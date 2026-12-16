@@ -158,6 +158,8 @@
     } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
     import {
       getFirestore,
+      collection,
+      getDocs,
       doc,
       getDoc,
       setDoc,
@@ -421,7 +423,7 @@ function doPost(e) {
       darkMode: window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches,
       portfolioMode: 'receivables', // 'receivables' (Clientes - A Receber) | 'payables' (Meus Bancos - A Pagar)
       mobileMenuOpen: false,
-      activeTab: 'dashboard', // 'dashboard' | 'clients' | 'schedule' | 'reports' | 'simulator' | 'backup' | 'cloud'
+      activeTab: 'dashboard', // 'dashboard' | 'clients' | 'schedule' | 'reports' | 'simulator' | 'backup' | 'admin' | 'cloud'
       contextPersonId: 'all', // 'all' ou id de um cliente
       contextCreditorId: 'all', // 'all' ou id de um banco/credor
       todayISO: getTodayISO(),
@@ -441,6 +443,19 @@ function doPost(e) {
       accountModalOpen: false,
       accountBusy: false,
       accountMsg: null, // { type: 'ok'|'error', text: '' }
+      userPasswordNotice: null, // { mustChangePassword, provisionalPasswordNote, adminPasswordNotice, updatedAt, by }
+
+      // Aba Painel Administrador (Exclusiva Admin)
+      adminUsersList: [],
+      adminUsersLoaded: false,
+      adminUsersLoading: false,
+      adminUsersError: '',
+      adminLastLoadedAt: '',
+      adminSearch: '',
+      adminRoleFilter: 'all', // 'all' | 'admin' | 'user' | 'notice'
+      adminActionBusyUid: '',
+      adminPasswordModal: null, // { uid, username, mustChangePassword, provisionalPasswordNote, adminPasswordNotice, busy, error }
+      adminDeleteUserModal: null, // { uid, username, role, peopleCount, loansCount, creditorsCount, payablesCount, busy, error }
 
       // Aba Clientes/Bancos e Contratos
       clientsSelectedPersonId: '',
@@ -1177,7 +1192,12 @@ function doPost(e) {
           UI.currentUserUid = '';
           UI.currentUsername = '';
           UI.currentUserRole = 'user';
-          if (UI.activeTab === 'cloud') UI.activeTab = 'dashboard';
+          UI.userPasswordNotice = null;
+          UI.adminUsersList = [];
+          UI.adminUsersLoaded = false;
+          UI.adminPasswordModal = null;
+          UI.adminDeleteUserModal = null;
+          if (UI.activeTab === 'cloud' || UI.activeTab === 'admin') UI.activeTab = 'dashboard';
           renderApp();
           return;
         }
@@ -1225,11 +1245,26 @@ function doPost(e) {
         }
         pendingRegistrationUsername = '';
 
+        const extractNoticeFromProfile = (d) => {
+          if (!d) return null;
+          if (d.mustChangePassword || d.adminPasswordNotice || d.provisionalPasswordNote) {
+            return {
+              mustChangePassword: Boolean(d.mustChangePassword),
+              provisionalPasswordNote: d.provisionalPasswordNote || '',
+              adminPasswordNotice: d.adminPasswordNotice || '',
+              updatedAt: d.passwordNoticeUpdatedAt || d.updatedAt || '',
+              by: d.passwordNoticeBy || 'Administrador'
+            };
+          }
+          return null;
+        };
+
         const profileData = userSnap.exists() ? userSnap.data() : { role: 'user' };
         UI.currentUsername = profileData.username || fallbackUsername;
         UI.currentUserRole = profileData.role === 'admin' ? 'admin' : 'user';
+        UI.userPasswordNotice = extractNoticeFromProfile(profileData);
 
-        if (!isCurrentUserAdmin() && UI.activeTab === 'cloud') {
+        if (!isCurrentUserAdmin() && (UI.activeTab === 'cloud' || UI.activeTab === 'admin')) {
           UI.activeTab = 'dashboard';
         }
 
@@ -1302,7 +1337,7 @@ function doPost(e) {
         } catch (ignore) {}
       }
 
-        // 3. Escuta em tempo real mudanças no perfil (ex.: promoção imediata para Admin)
+        // 3. Escuta em tempo real mudanças no perfil (promoção/rebaixamento Admin e avisos de senha)
         userRoleUnsubscribe = onSnapshot(
           firestoreUserDocRef,
           (snap) => {
@@ -1310,13 +1345,27 @@ function doPost(e) {
             const d = snap.data();
             const nextRole = d.role === 'admin' ? 'admin' : 'user';
             const nextName = d.username || UI.currentUsername;
-            const roleChanged = nextRole !== UI.currentUserRole || nextName !== UI.currentUsername;
+            const nextNotice = (d.mustChangePassword || d.adminPasswordNotice || d.provisionalPasswordNote)
+              ? {
+                  mustChangePassword: Boolean(d.mustChangePassword),
+                  provisionalPasswordNote: d.provisionalPasswordNote || '',
+                  adminPasswordNotice: d.adminPasswordNotice || '',
+                  updatedAt: d.passwordNoticeUpdatedAt || d.updatedAt || '',
+                  by: d.passwordNoticeBy || 'Administrador'
+                }
+              : null;
+            const prevNoticeJSON = JSON.stringify(UI.userPasswordNotice);
+            const nextNoticeJSON = JSON.stringify(nextNotice);
+            const changed = nextRole !== UI.currentUserRole || nextName !== UI.currentUsername || prevNoticeJSON !== nextNoticeJSON;
+
             UI.currentUserRole = nextRole;
             UI.currentUsername = nextName;
-            if (!isCurrentUserAdmin() && UI.activeTab === 'cloud') {
+            UI.userPasswordNotice = nextNotice;
+
+            if (!isCurrentUserAdmin() && (UI.activeTab === 'cloud' || UI.activeTab === 'admin')) {
               UI.activeTab = 'dashboard';
             }
-            if (roleChanged) renderApp();
+            if (changed) renderApp();
           },
           (err) => console.warn('Aviso listener perfil:', err)
         );
@@ -2893,13 +2942,16 @@ function doPost(e) {
     // ============================================================================
     window.AppActions = {
       setTab(tab) {
-        if (tab === 'cloud' && !isCurrentUserAdmin()) {
+        if ((tab === 'cloud' || tab === 'admin') && !isCurrentUserAdmin()) {
           showToast('Acesso restrito ao Administrador.', 'error');
           return;
         }
         UI.activeTab = tab;
         UI.mobileMenuOpen = false;
         renderApp();
+        if (tab === 'admin' && isCurrentUserAdmin() && !UI.adminUsersLoaded && !UI.adminUsersLoading) {
+          window.AppActions.loadAdminUsersDirectory(false);
+        }
         requestAnimationFrame(() => {
           const activeBtn = document.querySelector(`[data-nav-tab="${tab}"]`);
           const scroller = document.getElementById('top-nav-tabs-scroll');
@@ -4366,6 +4418,21 @@ function doPost(e) {
           const cred = EmailAuthProvider.credential(firestoreUser.email, curPass);
           await reauthenticateWithCredential(firestoreUser, cred);
           await updatePassword(firestoreUser, newPass);
+          // Se havia aviso/senha provisória registrado pelo Admin, limpa automaticamente após a troca!
+          if (firestoreUserDocRef && UI.userPasswordNotice) {
+            try {
+              await updateDoc(firestoreUserDocRef, {
+                mustChangePassword: deleteField(),
+                provisionalPasswordNote: deleteField(),
+                adminPasswordNotice: deleteField(),
+                passwordNoticeUpdatedAt: deleteField(),
+                passwordNoticeBy: deleteField(),
+                lastPasswordChangedAt: new Date().toISOString(),
+                updatedAt: new Date().toISOString()
+              });
+              UI.userPasswordNotice = null;
+            } catch (ignore) {}
+          }
           UI.accountBusy = false;
           UI.accountMsg = { type: 'ok', text: 'Senha da sua conta atualizada com sucesso!' };
           renderApp();
@@ -4460,6 +4527,391 @@ function doPost(e) {
           }
           renderApp();
         }
+      },
+
+      async dismissMyPasswordNotice() {
+        if (!firestoreUserDocRef) {
+          UI.userPasswordNotice = null;
+          renderApp();
+          return;
+        }
+        try {
+          await updateDoc(firestoreUserDocRef, {
+            mustChangePassword: deleteField(),
+            provisionalPasswordNote: deleteField(),
+            adminPasswordNotice: deleteField(),
+            passwordNoticeUpdatedAt: deleteField(),
+            passwordNoticeBy: deleteField(),
+            updatedAt: new Date().toISOString()
+          });
+          UI.userPasswordNotice = null;
+          renderApp();
+          showToast('Aviso dispensado.', 'info');
+        } catch (err) {
+          console.error('Erro ao dispensar aviso:', err);
+          UI.userPasswordNotice = null;
+          renderApp();
+        }
+      },
+
+      // --- PAINEL ADMINISTRADOR: GESTÃO DE USUÁRIOS NO FIRESTORE ---
+      async loadAdminUsersDirectory(showFeedback = false) {
+        if (!isCurrentUserAdmin() || !firestoreDb) return;
+        UI.adminUsersLoading = true;
+        UI.adminUsersError = '';
+        renderApp();
+
+        try {
+          const [usersSnap, portfoliosSnap] = await Promise.all([
+            withTimeout(getDocs(collection(firestoreDb, 'users')), 10000, 'ADMIN_USERS_TIMEOUT'),
+            withTimeout(getDocs(collection(firestoreDb, 'portfolios')), 10000, 'ADMIN_PORTFOLIOS_TIMEOUT')
+          ]);
+
+          const portfoliosMap = new Map();
+          portfoliosSnap.forEach((pDoc) => {
+            const raw = pDoc.data() || {};
+            let peopleCount = 0;
+            let loansCount = 0;
+            let creditorsCount = 0;
+            let payablesCount = 0;
+            try {
+              const parsed = raw.payloadJSON ? JSON.parse(raw.payloadJSON) : raw;
+              if (parsed && typeof parsed === 'object') {
+                peopleCount = Array.isArray(parsed.people) ? parsed.people.length : 0;
+                loansCount = Array.isArray(parsed.loans) ? parsed.loans.length : 0;
+                creditorsCount = Array.isArray(parsed.creditors) ? parsed.creditors.length : 0;
+                payablesCount = Array.isArray(parsed.payables) ? parsed.payables.length : 0;
+              }
+            } catch (ignore) {}
+            portfoliosMap.set(pDoc.id, {
+              exists: true,
+              peopleCount,
+              loansCount,
+              creditorsCount,
+              payablesCount,
+              updatedAt: raw.updatedAt || '',
+              lastAction: raw.lastAction || ''
+            });
+          });
+
+          const list = [];
+          const seenUids = new Set();
+
+          usersSnap.forEach((uDoc) => {
+            const uid = uDoc.id;
+            seenUids.add(uid);
+            const d = uDoc.data() || {};
+            const pStats = portfoliosMap.get(uid) || {
+              exists: false,
+              peopleCount: 0,
+              loansCount: 0,
+              creditorsCount: 0,
+              payablesCount: 0,
+              updatedAt: '',
+              lastAction: ''
+            };
+            const uname = d.username || `usuario_${uid.slice(0, 6)}`;
+            const slug = normalizeUsernameSlug(uname).replace(/[^a-z0-9._-]/g, '');
+            list.push({
+              uid,
+              hasUserDoc: true,
+              username: uname,
+              internalEmail: slug.length >= 3 ? `${slug}${USERNAME_INTERNAL_DOMAIN}` : '',
+              role: d.role === 'admin' ? 'admin' : 'user',
+              createdAt: d.createdAt || '',
+              updatedAt: d.updatedAt || pStats.updatedAt || '',
+              mustChangePassword: Boolean(d.mustChangePassword),
+              provisionalPasswordNote: d.provisionalPasswordNote || '',
+              adminPasswordNotice: d.adminPasswordNotice || '',
+              passwordNoticeUpdatedAt: d.passwordNoticeUpdatedAt || '',
+              passwordNoticeBy: d.passwordNoticeBy || '',
+              portfolio: pStats
+            });
+          });
+
+          // Inclui também eventuais carteiras órfãs (sem doc em users/{uid}) para visibilidade total do Admin
+          portfoliosMap.forEach((pStats, uid) => {
+            if (seenUids.has(uid)) return;
+            list.push({
+              uid,
+              hasUserDoc: false,
+              username: `Carteira s/ Perfil (${uid.slice(0, 8)})`,
+              internalEmail: '',
+              role: 'user',
+              createdAt: '',
+              updatedAt: pStats.updatedAt || '',
+              mustChangePassword: false,
+              provisionalPasswordNote: '',
+              adminPasswordNotice: '',
+              passwordNoticeUpdatedAt: '',
+              passwordNoticeBy: '',
+              portfolio: pStats
+            });
+          });
+
+          list.sort((a, b) => {
+            if (a.uid === UI.currentUserUid) return -1;
+            if (b.uid === UI.currentUserUid) return 1;
+            if (a.role !== b.role) return a.role === 'admin' ? -1 : 1;
+            return String(a.username).localeCompare(String(b.username), 'pt-BR');
+          });
+
+          UI.adminUsersList = list;
+          UI.adminUsersLoaded = true;
+          UI.adminUsersLoading = false;
+          UI.adminLastLoadedAt = formatDateTimeBR(new Date().toISOString());
+          renderApp();
+          if (showFeedback) {
+            showToast(`Lista atualizada (${list.length} conta${list.length === 1 ? '' : 's'})!`, 'success');
+          }
+        } catch (err) {
+          console.error('Erro ao carregar lista de usuários Admin:', err);
+          UI.adminUsersLoading = false;
+          const code = String(err?.code || '');
+          UI.adminUsersError = code === 'permission-denied'
+            ? 'Permissão negada pelo Firestore ao listar usuários. Confirme se publicou as novas Regras com isAdmin() em users e portfolios.'
+            : 'Não foi possível carregar os usuários cadastrados no momento. Verifique sua conexão e tente novamente.';
+          renderApp();
+        }
+      },
+
+      confirmToggleAdminUserRole(targetUid) {
+        if (!isCurrentUserAdmin()) return;
+        if (targetUid === UI.currentUserUid) {
+          showToast('Por segurança, você não pode remover o privilégio Admin da sua própria sessão ativa.', 'error');
+          return;
+        }
+        const target = UI.adminUsersList.find((u) => u.uid === targetUid);
+        if (!target) return;
+
+        const nextRole = target.role === 'admin' ? 'user' : 'admin';
+        UI.confirmModal = {
+          title: nextRole === 'admin'
+            ? `Promover "${target.username}" para Administrador?`
+            : `Alterar "${target.username}" para Usuário Comum?`,
+          message: nextRole === 'admin'
+            ? `Atenção: "${target.username}" passará a ter acesso às abas Painel Administrador e Nuvem e Segurança.`
+            : `"${target.username}" perderá o acesso às abas administrativas e continuará acessando apenas a própria carteira.`,
+          confirmLabel: nextRole === 'admin' ? 'Sim, tornar Admin' : 'Sim, tornar Usuário',
+          onConfirm: async () => {
+            UI.confirmModal = null;
+            UI.adminActionBusyUid = targetUid;
+            renderApp();
+            try {
+              const uRef = doc(firestoreDb, 'users', targetUid);
+              await setDoc(
+                uRef,
+                {
+                  username: target.username,
+                  usernameLower: normalizeUsernameSlug(target.username),
+                  role: nextRole,
+                  updatedAt: new Date().toISOString()
+                },
+                { merge: true }
+              );
+              UI.adminActionBusyUid = '';
+              await window.AppActions.loadAdminUsersDirectory(false);
+              showToast(
+                `Função de "${target.username}" alterada para ${nextRole === 'admin' ? 'Administrador' : 'Usuário'}!`,
+                'success'
+              );
+            } catch (err) {
+              console.error('Erro ao alterar função do usuário:', err);
+              UI.adminActionBusyUid = '';
+              renderApp();
+              showToast('Erro ao atualizar função no Firestore.', 'error');
+            }
+          }
+        };
+        renderApp();
+      },
+
+      openAdminPasswordNoticeModal(targetUid) {
+        if (!isCurrentUserAdmin()) return;
+        const target = UI.adminUsersList.find((u) => u.uid === targetUid);
+        if (!target) return;
+
+        UI.adminPasswordModal = {
+          uid: target.uid,
+          username: target.username,
+          internalEmail: target.internalEmail,
+          mustChangePassword: target.mustChangePassword !== false,
+          provisionalPasswordNote: target.provisionalPasswordNote || '',
+          adminPasswordNotice:
+            target.adminPasswordNotice ||
+            'Solicitação do administrador: acesse Minha Conta e atualize sua senha de acesso.',
+          busy: false,
+          error: ''
+        };
+        renderApp();
+      },
+
+      closeAdminPasswordNoticeModal() {
+        UI.adminPasswordModal = null;
+        renderApp();
+      },
+
+      generateSuggestedTempPassword() {
+        if (!UI.adminPasswordModal) return;
+        const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
+        let out = 'Agi@';
+        for (let i = 0; i < 6; i++) {
+          out += chars.charAt(Math.floor(Math.random() * chars.length));
+        }
+        const inp = document.getElementById('adm-prov-pass-input');
+        if (inp) inp.value = out;
+        UI.adminPasswordModal.provisionalPasswordNote = out;
+      },
+
+      async submitAdminPasswordNoticeModal(e) {
+        e.preventDefault();
+        if (!isCurrentUserAdmin() || !UI.adminPasswordModal) return;
+        const modal = UI.adminPasswordModal;
+
+        const provPass = (document.getElementById('adm-prov-pass-input')?.value || '').trim();
+        const noticeTxt = (document.getElementById('adm-pass-notice-input')?.value || '').trim();
+        const mustChange = Boolean(document.getElementById('adm-must-change-chk')?.checked);
+
+        if (!provPass && !noticeTxt && !mustChange) {
+          modal.error = 'Preencha uma senha provisória/orientação ou marque a solicitação de troca de senha.';
+          renderApp();
+          return;
+        }
+
+        modal.busy = true;
+        modal.error = '';
+        renderApp();
+
+        try {
+          const uRef = doc(firestoreDb, 'users', modal.uid);
+          await setDoc(
+            uRef,
+            {
+              mustChangePassword: mustChange,
+              provisionalPasswordNote: provPass,
+              adminPasswordNotice: noticeTxt,
+              passwordNoticeUpdatedAt: new Date().toISOString(),
+              passwordNoticeBy: UI.currentUsername || 'Admin',
+              updatedAt: new Date().toISOString()
+            },
+            { merge: true }
+          );
+          const targetName = modal.username;
+          UI.adminPasswordModal = null;
+          await window.AppActions.loadAdminUsersDirectory(false);
+          showToast(`Aviso / orientação de senha gravado no perfil de "${targetName}"!`, 'success');
+        } catch (err) {
+          console.error('Erro ao gravar aviso de senha:', err);
+          if (UI.adminPasswordModal) {
+            UI.adminPasswordModal.busy = false;
+            UI.adminPasswordModal.error = 'Falha ao gravar no Firestore. Verifique as permissões e sua conexão.';
+          }
+          renderApp();
+        }
+      },
+
+      async clearAdminUserPasswordNotice(targetUid) {
+        if (!isCurrentUserAdmin()) return;
+        const target = UI.adminUsersList.find((u) => u.uid === targetUid);
+        if (!target) return;
+
+        if (UI.adminPasswordModal) {
+          UI.adminPasswordModal.busy = true;
+          renderApp();
+        }
+
+        try {
+          const uRef = doc(firestoreDb, 'users', targetUid);
+          await updateDoc(uRef, {
+            mustChangePassword: deleteField(),
+            provisionalPasswordNote: deleteField(),
+            adminPasswordNotice: deleteField(),
+            passwordNoticeUpdatedAt: deleteField(),
+            passwordNoticeBy: deleteField(),
+            updatedAt: new Date().toISOString()
+          });
+          UI.adminPasswordModal = null;
+          await window.AppActions.loadAdminUsersDirectory(false);
+          showToast(`Aviso de senha removido de "${target.username}".`, 'success');
+        } catch (err) {
+          console.error('Erro ao limpar aviso de senha:', err);
+          if (UI.adminPasswordModal) UI.adminPasswordModal.busy = false;
+          renderApp();
+          showToast('Não foi possível limpar o aviso de senha.', 'error');
+        }
+      },
+
+      openAdminDeleteUserModal(targetUid) {
+        if (!isCurrentUserAdmin()) return;
+        if (targetUid === UI.currentUserUid) {
+          showToast('Para excluir sua própria conta liberando seu usuário no Auth, use "Minha Conta → Excluir Minha Conta".', 'info');
+          window.AppActions.openAccountModal();
+          return;
+        }
+        const target = UI.adminUsersList.find((u) => u.uid === targetUid);
+        if (!target) return;
+
+        UI.adminDeleteUserModal = {
+          uid: target.uid,
+          username: target.username,
+          internalEmail: target.internalEmail,
+          role: target.role,
+          peopleCount: target.portfolio?.peopleCount || 0,
+          loansCount: target.portfolio?.loansCount || 0,
+          creditorsCount: target.portfolio?.creditorsCount || 0,
+          payablesCount: target.portfolio?.payablesCount || 0,
+          busy: false,
+          error: ''
+        };
+        renderApp();
+      },
+
+      closeAdminDeleteUserModal() {
+        UI.adminDeleteUserModal = null;
+        renderApp();
+      },
+
+      async executeAdminDeleteUser(e) {
+        if (e) e.preventDefault();
+        if (!isCurrentUserAdmin() || !UI.adminDeleteUserModal) return;
+        const modal = UI.adminDeleteUserModal;
+
+        if (modal.uid === UI.currentUserUid) {
+          modal.error = 'Use Minha Conta para excluir sua própria conta ativa.';
+          renderApp();
+          return;
+        }
+
+        modal.busy = true;
+        modal.error = '';
+        renderApp();
+
+        try {
+          // Apaga carteira (portfolios/{uid}) e perfil (users/{uid}) no Firestore
+          await deleteDoc(doc(firestoreDb, 'portfolios', modal.uid));
+          await deleteDoc(doc(firestoreDb, 'users', modal.uid));
+          removeUserLocalCache(modal.uid);
+
+          const removedName = modal.username;
+          UI.adminDeleteUserModal = null;
+          await window.AppActions.loadAdminUsersDirectory(false);
+          showToast(
+            `Perfil e carteira de "${removedName}" excluídos do Firestore!`,
+            'success'
+          );
+        } catch (err) {
+          console.error('Erro ao excluir usuário pelo Painel Admin:', err);
+          if (UI.adminDeleteUserModal) {
+            UI.adminDeleteUserModal.busy = false;
+            UI.adminDeleteUserModal.error =
+              'Erro ao apagar documentos no Firestore. Verifique se publicou as novas Regras de Segurança.';
+          }
+          renderApp();
+        }
+      },
+
+      copyTextQuick(val, label = 'Copiado!') {
+        copyTextToClipboard(val, label);
       },
 
       copyAppsScriptCode() {
@@ -6166,7 +6618,412 @@ function doPost(e) {
     }
 
     // ============================================================================
-    // ABA 7: NUVEM E SEGURANÇA (EXCLUSIVA DO ADMINISTRADOR)
+    // ABA 7: PAINEL ADMINISTRADOR — GESTÃO DE USUÁRIOS (EXCLUSIVA DO ADMIN)
+    // ============================================================================
+    function renderAdminPanelTab() {
+      if (!isCurrentUserAdmin()) {
+        return `
+          <div class="bg-white dark:bg-slate-900 rounded-2xl p-10 text-center border border-slate-200 dark:border-slate-800">
+            <p class="text-sm font-extrabold text-rose-600">Acesso restrito ao Administrador.</p>
+          </div>
+        `;
+      }
+
+      const allUsers = UI.adminUsersList || [];
+      const totalUsers = allUsers.length;
+      const adminsCount = allUsers.filter((u) => u.role === 'admin').length;
+      const regularCount = Math.max(0, totalUsers - adminsCount);
+      const pendingNoticesCount = allUsers.filter(
+        (u) => u.mustChangePassword || u.provisionalPasswordNote || u.adminPasswordNotice
+      ).length;
+      const activePortfoliosCount = allUsers.filter(
+        (u) =>
+          (u.portfolio?.peopleCount || 0) +
+            (u.portfolio?.loansCount || 0) +
+            (u.portfolio?.creditorsCount || 0) +
+            (u.portfolio?.payablesCount || 0) >
+          0
+      ).length;
+
+      const q = (UI.adminSearch || '').trim().toLowerCase();
+      const filteredUsers = allUsers.filter((u) => {
+        const hasNotice = Boolean(u.mustChangePassword || u.provisionalPasswordNote || u.adminPasswordNotice);
+        if (UI.adminRoleFilter === 'admin' && u.role !== 'admin') return false;
+        if (UI.adminRoleFilter === 'user' && u.role !== 'user') return false;
+        if (UI.adminRoleFilter === 'notice' && !hasNotice) return false;
+        if (q) {
+          const hay = `${u.username} ${u.uid} ${u.internalEmail} ${u.role}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+
+      return `
+        <div class="space-y-6">
+          <!-- CABEÇALHO DO PAINEL ADMINISTRADOR -->
+          <div class="bg-white dark:bg-slate-900 rounded-2xl p-6 border border-slate-200/80 dark:border-slate-800 shadow-sm space-y-5">
+            <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-slate-100 dark:border-slate-800">
+              <div class="flex items-start gap-3.5">
+                <div class="w-11 h-11 rounded-2xl bg-gradient-to-br from-amber-500 to-orange-600 text-white flex items-center justify-center shadow-sm shrink-0">
+                  <i data-lucide="user-cog" class="w-5 h-5"></i>
+                </div>
+                <div>
+                  <div class="flex flex-wrap items-center gap-2">
+                    <span class="text-[11px] font-extrabold uppercase tracking-wider text-amber-600 dark:text-amber-400">Gestão Central de Contas • AgiControl</span>
+                    <span class="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300 border border-amber-300 dark:border-amber-800">ADMIN: ${escapeHTML(UI.currentUsername)}</span>
+                  </div>
+                  <h3 class="text-lg font-extrabold text-slate-900 dark:text-white mt-0.5">Painel Administrador — Usuários Cadastrados</h3>
+                  <p class="text-xs text-slate-500 dark:text-slate-400">
+                    Visualize perfis cadastrados no Firestore, altere permissões (<code>Usuário</code> ⇄ <code>Admin</code>), registre avisos/senhas provisórias e remova perfis e carteiras.
+                  </p>
+                </div>
+              </div>
+
+              <div class="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onclick="AppActions.loadAdminUsersDirectory(true)"
+                  ${UI.adminUsersLoading ? 'disabled' : ''}
+                  class="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-teal-600 hover:bg-teal-500 text-white text-xs font-extrabold shadow-xs cursor-pointer disabled:opacity-60"
+                >
+                  <i data-lucide="refresh-cw" class="w-3.5 h-3.5 ${UI.adminUsersLoading ? 'animate-spin' : ''}"></i>
+                  <span>${UI.adminUsersLoading ? 'Carregando...' : 'Atualizar Usuários'}</span>
+                </button>
+                <button
+                  type="button"
+                  onclick="AppActions.setTab('cloud')"
+                  class="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs font-bold cursor-pointer"
+                >
+                  <i data-lucide="shield-check" class="w-3.5 h-3.5"></i>
+                  <span>Nuvem e Segurança</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- 4 KPIs DO DIRETÓRIO DE USUÁRIOS -->
+            <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3.5 text-xs tabular-nums">
+              <div class="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700">
+                <span class="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400 block">Contas no Firestore</span>
+                <strong class="text-xl font-extrabold text-slate-900 dark:text-white mt-1 block">${totalUsers} conta(s)</strong>
+                <span class="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 block">${UI.adminLastLoadedAt ? `Atualizado: ${escapeHTML(UI.adminLastLoadedAt)}` : 'Sincronizado com Firestore'}</span>
+              </div>
+
+              <div class="p-4 rounded-xl bg-amber-50/70 dark:bg-amber-950/25 border border-amber-200/80 dark:border-amber-800/70">
+                <span class="text-[11px] font-extrabold uppercase tracking-wider text-amber-800 dark:text-amber-300 block">Níveis de Permissão</span>
+                <strong class="text-xl font-extrabold text-amber-900 dark:text-amber-200 mt-1 block">${adminsCount} Admin • ${regularCount} Usuário(s)</strong>
+                <span class="text-[11px] text-amber-800/80 dark:text-amber-300/80 mt-0.5 block">Controle de acesso por UID</span>
+              </div>
+
+              <div class="p-4 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/25 border border-emerald-200/80 dark:border-emerald-800/70">
+                <span class="text-[11px] font-extrabold uppercase tracking-wider text-emerald-800 dark:text-emerald-300 block">Carteiras com Dados</span>
+                <strong class="text-xl font-extrabold text-emerald-900 dark:text-emerald-200 mt-1 block">${activePortfoliosCount} ativa(s)</strong>
+                <span class="text-[11px] text-emerald-800/80 dark:text-emerald-300/80 mt-0.5 block">Com clientes ou bancos salvos</span>
+              </div>
+
+              <div class="p-4 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/25 border border-indigo-200/80 dark:border-indigo-800/70">
+                <span class="text-[11px] font-extrabold uppercase tracking-wider text-indigo-800 dark:text-indigo-300 block">Avisos de Senha</span>
+                <strong class="text-xl font-extrabold text-indigo-900 dark:text-indigo-200 mt-1 block">${pendingNoticesCount} pendente(s)</strong>
+                <span class="text-[11px] text-indigo-800/80 dark:text-indigo-300/80 mt-0.5 block">Solicitações ativas p/ usuários</span>
+              </div>
+            </div>
+
+            <!-- Nota Transparente sobre Firebase Authentication Web SDK -->
+            <div class="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200/80 dark:border-slate-700/80 flex items-start gap-3 text-xs">
+              <i data-lucide="key-round" class="w-4 h-4 text-amber-500 shrink-0 mt-0.5"></i>
+              <div class="text-slate-600 dark:text-slate-300 leading-relaxed">
+                <strong class="text-slate-900 dark:text-white">Como funciona a integração Firestore + Firebase Auth no navegador:</strong>
+                Este painel gerencia em tempo real os perfis (<code>users</code>) e carteiras (<code>portfolios</code>) no Firestore. Por segurança nativa do SDK Web do Firebase (sem backend/Cloud Functions), senhas de terceiros não são sobrescritas diretamente no Auth pelo navegador — use o botão <strong>Aviso / Senha</strong> para registrar uma orientação/senha provisória que aparece para o usuário assim que ele entrar. Ao <strong>Excluir</strong> um usuário por aqui, os dados dele no Firestore são apagados na hora; caso deseje liberar o mesmo nome de usuário para novo cadastro, remova também o login correspondente na aba <em>Authentication → Users</em> do Console do Firebase (quando o próprio usuário exclui a própria conta em <em>Minha Conta</em>, o login já é liberado automaticamente).
+              </div>
+            </div>
+          </div>
+
+          ${UI.adminUsersError ? `
+            <div class="p-4 rounded-2xl bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200 text-xs font-bold flex items-start gap-2.5">
+              <i data-lucide="alert-triangle" class="w-4 h-4 shrink-0 mt-0.5"></i>
+              <span>${escapeHTML(UI.adminUsersError)}</span>
+            </div>
+          ` : ''}
+
+          <!-- BARRA DE FILTROS E BUSCA DE USUÁRIOS -->
+          <div class="bg-white dark:bg-slate-900 rounded-2xl p-4 border border-slate-200/80 dark:border-slate-800 shadow-sm flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div class="flex flex-wrap items-center gap-1.5">
+              ${[
+                { id: 'all', label: `Todos (${totalUsers})` },
+                { id: 'admin', label: `Admins (${adminsCount})` },
+                { id: 'user', label: `Usuários (${regularCount})` },
+                { id: 'notice', label: `Aviso Senha (${pendingNoticesCount})` }
+              ].map((f) => `
+                <button
+                  type="button"
+                  onclick="AppActions.setUI('adminRoleFilter', '${f.id}')"
+                  class="px-3 py-1.5 rounded-xl text-xs font-extrabold cursor-pointer transition-colors ${
+                    UI.adminRoleFilter === f.id
+                      ? 'bg-slate-900 text-white dark:bg-teal-600'
+                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300'
+                  }"
+                >${f.label}</button>
+              `).join('')}
+            </div>
+
+            <div class="flex items-center gap-2">
+              <input
+                type="text"
+                value="${escapeHTML(UI.adminSearch)}"
+                oninput="AppActions.setUI('adminSearch', this.value)"
+                placeholder="Buscar por nome de usuário ou UID..."
+                class="w-full sm:w-72 px-3.5 py-2 rounded-xl text-xs font-semibold bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 focus:outline-none focus:ring-2 focus:ring-teal-500"
+              />
+            </div>
+          </div>
+
+          <!-- LISTA DE USUÁRIOS (TABELA DESKTOP + CARDS MOBILE) -->
+          ${UI.adminUsersLoading && !UI.adminUsersLoaded ? `
+            <div class="bg-white dark:bg-slate-900 rounded-2xl p-12 text-center border border-slate-200 dark:border-slate-800 space-y-3">
+              <div class="w-8 h-8 mx-auto rounded-full border-2 border-teal-600 border-t-transparent animate-spin"></div>
+              <p class="text-xs font-extrabold text-slate-600 dark:text-slate-300">Consultando usuários e carteiras no Firestore...</p>
+            </div>
+          ` : filteredUsers.length === 0 ? `
+            <div class="bg-white dark:bg-slate-900 rounded-2xl p-10 text-center border border-slate-200 dark:border-slate-800">
+              <p class="text-sm font-bold text-slate-600 dark:text-slate-300">Nenhum usuário encontrado com os filtros selecionados.</p>
+            </div>
+          ` : `
+            <!-- Tabela Desktop (lg+) -->
+            <div class="hidden lg:block bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-sm overflow-hidden">
+              <div class="overflow-x-auto">
+                <table class="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr class="bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-800 text-[11px] font-extrabold uppercase text-slate-500">
+                      <th class="py-3.5 px-4">Usuário & Identificação</th>
+                      <th class="py-3.5 px-3">Permissão</th>
+                      <th class="py-3.5 px-3">Resumo da Carteira</th>
+                      <th class="py-3.5 px-3">Cadastro / Última Ativ.</th>
+                      <th class="py-3.5 px-3">Status de Senha</th>
+                      <th class="py-3.5 px-4 text-right">Gerenciar Conta</th>
+                    </tr>
+                  </thead>
+                  <tbody class="divide-y divide-slate-100 dark:divide-slate-800 tabular-nums">
+                    ${filteredUsers.map((u) => {
+                      const isMe = u.uid === UI.currentUserUid;
+                      const isUserAdm = u.role === 'admin';
+                      const hasNotice = Boolean(u.mustChangePassword || u.provisionalPasswordNote || u.adminPasswordNotice);
+                      const p = u.portfolio || {};
+                      const isRowBusy = UI.adminActionBusyUid === u.uid;
+
+                      return `
+                        <tr class="hover:bg-slate-50/80 dark:hover:bg-slate-800/40 ${isMe ? 'bg-teal-50/30 dark:bg-teal-950/15' : ''}">
+                          <td class="py-3.5 px-4">
+                            <div class="flex items-center gap-3">
+                              <div class="w-9 h-9 rounded-xl bg-gradient-to-br ${isUserAdm ? 'from-amber-500 to-orange-600' : 'from-teal-600 to-emerald-600'} text-white flex items-center justify-center font-extrabold text-xs shrink-0">
+                                ${escapeHTML(getInitials(u.username))}
+                              </div>
+                              <div class="min-w-0">
+                                <div class="flex items-center gap-1.5 flex-wrap">
+                                  <strong class="text-sm font-extrabold text-slate-900 dark:text-white">${escapeHTML(u.username)}</strong>
+                                  ${isMe ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-teal-100 text-teal-800 dark:bg-teal-950 dark:text-teal-300 border border-teal-300 dark:border-teal-800">Você</span>` : ''}
+                                  ${!u.hasUserDoc ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 text-rose-700 dark:bg-rose-950 dark:text-rose-300">Sem Perfil</span>` : ''}
+                                </div>
+                                <div class="flex items-center gap-1.5 text-[11px] text-slate-400 mt-0.5">
+                                  <code class="truncate max-w-[170px]" title="${escapeHTML(u.uid)}">UID: ${escapeHTML(u.uid)}</code>
+                                  <button type="button" onclick="AppActions.copyTextQuick('${escapeHTML(u.uid)}', 'UID copiado!')" title="Copiar UID completo" class="text-teal-600 dark:text-teal-400 hover:underline cursor-pointer">
+                                    <i data-lucide="copy" class="w-3 h-3"></i>
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          </td>
+
+                          <td class="py-3.5 px-3">
+                            <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-extrabold uppercase ${
+                              isUserAdm
+                                ? 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300 border border-amber-300 dark:border-amber-800'
+                                : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300 border border-slate-200 dark:border-slate-700'
+                            }">
+                              <i data-lucide="${isUserAdm ? 'shield-check' : 'users'}" class="w-3 h-3"></i>
+                              ${isUserAdm ? 'Admin' : 'Usuário'}
+                            </span>
+                          </td>
+
+                          <td class="py-3.5 px-3">
+                            <div class="font-bold text-slate-800 dark:text-slate-200">
+                              ${p.peopleCount || 0} cliente(s) • ${p.loansCount || 0} emprést.
+                            </div>
+                            <div class="text-[11px] text-slate-500 mt-0.5">
+                              ${p.creditorsCount || 0} banco(s) • ${p.payablesCount || 0} dívida(s)
+                            </div>
+                          </td>
+
+                          <td class="py-3.5 px-3">
+                            <div class="text-slate-700 dark:text-slate-200 font-semibold">
+                              ${u.createdAt ? `Criado: ${escapeHTML(formatDateTimeBR(u.createdAt))}` : 'Data não reg.'}
+                            </div>
+                            <div class="text-[11px] text-slate-400 mt-0.5 truncate max-w-[180px]" title="${escapeHTML(p.lastAction || '')}">
+                              ${u.updatedAt ? `Ativ.: ${escapeHTML(formatDateTimeBR(u.updatedAt))}` : '—'}
+                            </div>
+                          </td>
+
+                          <td class="py-3.5 px-3">
+                            ${hasNotice ? `
+                              <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-50 dark:bg-amber-950/50 border border-amber-300 dark:border-amber-800 text-amber-800 dark:text-amber-300 font-extrabold text-[11px]">
+                                <i data-lucide="bell-ring" class="w-3 h-3"></i>
+                                Aviso Ativo
+                              </span>
+                              ${u.provisionalPasswordNote ? `<span class="block text-[10px] text-slate-500 mt-0.5">Ref: <code>${escapeHTML(u.provisionalPasswordNote)}</code></span>` : ''}
+                            ` : `
+                              <span class="text-slate-400 font-medium">Normal</span>
+                            `}
+                          </td>
+
+                          <td class="py-3.5 px-4 text-right">
+                            <div class="inline-flex items-center justify-end gap-1.5">
+                              <button
+                                type="button"
+                                onclick="AppActions.openAdminPasswordNoticeModal('${escapeHTML(u.uid)}')"
+                                class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/60 dark:hover:bg-indigo-900/50 text-indigo-700 dark:text-indigo-300 border border-indigo-200/80 dark:border-indigo-800 text-[11px] font-extrabold cursor-pointer"
+                                title="Registrar aviso de troca de senha ou senha provisória"
+                              >
+                                <i data-lucide="key-round" class="w-3.5 h-3.5"></i>
+                                <span>Aviso / Senha</span>
+                              </button>
+
+                              ${!isMe ? `
+                                <button
+                                  type="button"
+                                  ${isRowBusy ? 'disabled' : ''}
+                                  onclick="AppActions.confirmToggleAdminUserRole('${escapeHTML(u.uid)}')"
+                                  class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-[11px] font-extrabold cursor-pointer disabled:opacity-50"
+                                  title="${isUserAdm ? 'Rebaixar para Usuário Comum' : 'Promover para Administrador'}"
+                                >
+                                  <i data-lucide="shield-check" class="w-3.5 h-3.5 ${isUserAdm ? 'text-slate-400' : 'text-amber-500'}"></i>
+                                  <span>${isUserAdm ? 'Tornar User' : 'Tornar Admin'}</span>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onclick="AppActions.openAdminDeleteUserModal('${escapeHTML(u.uid)}')"
+                                  class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/50 dark:hover:bg-rose-900/50 text-rose-600 dark:text-rose-400 border border-rose-200/80 dark:border-rose-800/70 text-[11px] font-extrabold cursor-pointer"
+                                  title="Excluir perfil e carteira deste usuário no Firestore"
+                                >
+                                  <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
+                                  <span>Excluir</span>
+                                </button>
+                              ` : `
+                                <button
+                                  type="button"
+                                  onclick="AppActions.openAccountModal()"
+                                  class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-teal-50 hover:bg-teal-100 dark:bg-teal-950/60 text-teal-700 dark:text-teal-300 border border-teal-200 dark:border-teal-800 text-[11px] font-extrabold cursor-pointer"
+                                >
+                                  <i data-lucide="user-cog" class="w-3.5 h-3.5"></i>
+                                  <span>Minha Conta</span>
+                                </button>
+                              `}
+                            </div>
+                          </td>
+                        </tr>
+                      `;
+                    }).join('')}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- Cards Mobile (< lg) -->
+            <div class="lg:hidden grid grid-cols-1 md:grid-cols-2 gap-3.5">
+              ${filteredUsers.map((u) => {
+                const isMe = u.uid === UI.currentUserUid;
+                const isUserAdm = u.role === 'admin';
+                const hasNotice = Boolean(u.mustChangePassword || u.provisionalPasswordNote || u.adminPasswordNotice);
+                const p = u.portfolio || {};
+
+                return `
+                  <div class="bg-white dark:bg-slate-900 rounded-2xl p-4 border ${isMe ? 'border-teal-400 dark:border-teal-700' : 'border-slate-200/80 dark:border-slate-800'} shadow-sm space-y-3.5">
+                    <div class="flex items-start justify-between gap-2">
+                      <div class="flex items-center gap-2.5 min-w-0">
+                        <div class="w-10 h-10 rounded-xl bg-gradient-to-br ${isUserAdm ? 'from-amber-500 to-orange-600' : 'from-teal-600 to-emerald-600'} text-white flex items-center justify-center font-extrabold text-xs shrink-0">
+                          ${escapeHTML(getInitials(u.username))}
+                        </div>
+                        <div class="min-w-0">
+                          <div class="flex items-center gap-1.5 flex-wrap">
+                            <h4 class="text-sm font-extrabold text-slate-900 dark:text-white truncate">${escapeHTML(u.username)}</h4>
+                            ${isMe ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-extrabold bg-teal-100 text-teal-800 dark:bg-teal-950 dark:text-teal-300">Você</span>` : ''}
+                          </div>
+                          <div class="flex items-center gap-1 text-[11px] text-slate-400">
+                            <code class="truncate max-w-[150px]">${escapeHTML(u.uid)}</code>
+                            <button type="button" onclick="AppActions.copyTextQuick('${escapeHTML(u.uid)}', 'UID copiado!')" class="text-teal-600 dark:text-teal-400 cursor-pointer">
+                              <i data-lucide="copy" class="w-3 h-3"></i>
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+
+                      <span class="px-2 py-0.5 rounded-full text-[10px] font-extrabold uppercase shrink-0 ${
+                        isUserAdm
+                          ? 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300 border border-amber-300 dark:border-amber-800'
+                          : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                      }">${isUserAdm ? 'Admin' : 'Usuário'}</span>
+                    </div>
+
+                    <div class="grid grid-cols-2 gap-2 p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 text-xs tabular-nums">
+                      <div>
+                        <span class="text-[10px] text-slate-400 block">Carteira Clientes</span>
+                        <strong class="text-slate-800 dark:text-slate-200">${p.peopleCount || 0} cli • ${p.loansCount || 0} emp</strong>
+                      </div>
+                      <div>
+                        <span class="text-[10px] text-slate-400 block">Meus Bancos</span>
+                        <strong class="text-slate-800 dark:text-slate-200">${p.creditorsCount || 0} bco • ${p.payablesCount || 0} dív</strong>
+                      </div>
+                    </div>
+
+                    ${hasNotice ? `
+                      <div class="p-2.5 rounded-xl bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-[11px] text-amber-900 dark:text-amber-200">
+                        <strong class="font-extrabold block">🔔 Aviso de Senha Ativo</strong>
+                        ${u.provisionalPasswordNote ? `<span class="block mt-0.5">Senha/Ref: <code>${escapeHTML(u.provisionalPasswordNote)}</code></span>` : ''}
+                      </div>
+                    ` : ''}
+
+                    <div class="flex flex-wrap items-center gap-2 pt-1 border-t border-slate-100 dark:border-slate-800">
+                      <button
+                        type="button"
+                        onclick="AppActions.openAdminPasswordNoticeModal('${escapeHTML(u.uid)}')"
+                        class="flex-1 py-2 px-2.5 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 text-xs font-extrabold inline-flex items-center justify-center gap-1 cursor-pointer"
+                      >
+                        <i data-lucide="key-round" class="w-3.5 h-3.5"></i> Aviso / Senha
+                      </button>
+                      ${!isMe ? `
+                        <button
+                          type="button"
+                          onclick="AppActions.confirmToggleAdminUserRole('${escapeHTML(u.uid)}')"
+                          class="py-2 px-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-extrabold cursor-pointer"
+                        >
+                          ${isUserAdm ? 'Tornar User' : 'Tornar Admin'}
+                        </button>
+                        <button
+                          type="button"
+                          onclick="AppActions.openAdminDeleteUserModal('${escapeHTML(u.uid)}')"
+                          class="py-2 px-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400 text-xs font-extrabold inline-flex items-center justify-center gap-1 cursor-pointer"
+                        >
+                          <i data-lucide="trash-2" class="w-3.5 h-3.5"></i> Excluir
+                        </button>
+                      ` : `
+                        <button
+                          type="button"
+                          onclick="AppActions.openAccountModal()"
+                          class="py-2 px-3 rounded-xl bg-teal-50 dark:bg-teal-950/60 text-teal-700 dark:text-teal-300 text-xs font-extrabold cursor-pointer"
+                        >
+                          Minha Conta
+                        </button>
+                      `}
+                    </div>
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          `}
+        </div>
+      `;
+    }
+
+    // ============================================================================
+    // ABA 8: NUVEM E SEGURANÇA (EXCLUSIVA DO ADMINISTRADOR)
     // ============================================================================
     function renderCloudSecurityTab() {
       if (!isCurrentUserAdmin()) {
@@ -6202,6 +7059,9 @@ function doPost(e) {
               </div>
 
               <div class="flex flex-wrap items-center gap-2">
+                <button type="button" onclick="AppActions.setTab('admin')" class="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-extrabold shadow-xs cursor-pointer">
+                  <i data-lucide="users" class="w-3.5 h-3.5"></i> Painel Administrador
+                </button>
                 <button type="button" onclick="AppActions.openAccountModal()" class="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-teal-600 hover:bg-teal-500 text-white text-xs font-extrabold shadow-xs cursor-pointer">
                   <i data-lucide="user-cog" class="w-3.5 h-3.5"></i> Minha Conta & Senha
                 </button>
@@ -6929,13 +7789,18 @@ function doPost(e) {
                     </form>
                   </details>
                 ` : `
-                  <div class="pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs">
+                  <div class="pt-2 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
                     <span class="text-emerald-600 dark:text-emerald-400 font-extrabold inline-flex items-center gap-1.5">
                       <i data-lucide="shield-check" class="w-4 h-4"></i> Permissão Admin Ativa
                     </span>
-                    <button type="button" onclick="AppActions.closeAccountModal(); AppActions.setTab('cloud');" class="text-teal-600 dark:text-teal-400 font-extrabold hover:underline cursor-pointer">
-                      Abrir Nuvem e Segurança →
-                    </button>
+                    <div class="flex items-center gap-3">
+                      <button type="button" onclick="AppActions.closeAccountModal(); AppActions.setTab('admin');" class="text-amber-600 dark:text-amber-400 font-extrabold hover:underline cursor-pointer">
+                        Painel Admin →
+                      </button>
+                      <button type="button" onclick="AppActions.closeAccountModal(); AppActions.setTab('cloud');" class="text-teal-600 dark:text-teal-400 font-extrabold hover:underline cursor-pointer">
+                        Nuvem →
+                      </button>
+                    </div>
                   </div>
                 `}
 
@@ -7047,6 +7912,186 @@ function doPost(e) {
                   </button>
                   <button type="submit" ${vm.busy ? 'disabled' : ''} class="px-5 py-2.5 rounded-xl text-xs font-extrabold bg-teal-600 hover:bg-teal-500 text-white shadow-sm cursor-pointer disabled:opacity-50">
                     ${vm.busy ? 'Processando...' : isDecrypt ? 'Descriptografar e Importar' : 'Exportar .vault.json'}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        `;
+      }
+
+      // 5C. Modal Admin: Registrar Aviso / Senha Provisória no Perfil do Usuário
+      if (UI.adminPasswordModal && isCurrentUserAdmin()) {
+        const am = UI.adminPasswordModal;
+        html += `
+          <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-xs overflow-y-auto">
+            <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-lg w-full border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden my-6">
+              <div class="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+                <div class="flex items-center gap-2.5">
+                  <div class="w-9 h-9 rounded-xl bg-indigo-50 dark:bg-indigo-950 text-indigo-600 dark:text-indigo-400 flex items-center justify-center">
+                    <i data-lucide="key-round" class="w-5 h-5"></i>
+                  </div>
+                  <div>
+                    <h3 class="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white">
+                      Gerenciar Senha / Aviso — ${escapeHTML(am.username)}
+                    </h3>
+                    <p class="text-[11px] text-slate-500 truncate max-w-[280px]">UID: ${escapeHTML(am.uid)}</p>
+                  </div>
+                </div>
+                <button type="button" onclick="AppActions.closeAdminPasswordNoticeModal()" class="text-slate-400 hover:text-slate-600 cursor-pointer">✕</button>
+              </div>
+
+              <form onsubmit="AppActions.submitAdminPasswordNoticeModal(event)" class="p-6 space-y-4">
+                <div class="p-3.5 rounded-xl bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200/80 dark:border-amber-800/70 text-[11px] text-amber-950 dark:text-amber-200 leading-relaxed">
+                  <strong>Aviso técnico transparente (Firebase Auth):</strong> O SDK Web no navegador não altera diretamente a credencial criptografada de outro usuário no Firebase Authentication sem a sessão dele. Ao salvar abaixo, este aviso e a senha sugerida/provisória aparecerão em destaque para <strong>${escapeHTML(am.username)}</strong> assim que ele acessar o sistema, orientando-o a atualizar a senha em <em>Minha Conta</em>.
+                  ${am.internalEmail ? `<span class="block mt-1 text-amber-800 dark:text-amber-300">Login interno no Auth: <code>${escapeHTML(am.internalEmail)}</code></span>` : ''}
+                </div>
+
+                ${am.error ? `
+                  <div class="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/70 border border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200 text-xs font-bold">
+                    ${escapeHTML(am.error)}
+                  </div>
+                ` : ''}
+
+                <div>
+                  <div class="flex items-center justify-between mb-1.5">
+                    <label for="adm-prov-pass-input" class="text-xs font-extrabold text-slate-700 dark:text-slate-300">
+                      Senha Provisória / Sugerida (Opcional)
+                    </label>
+                    <button
+                      type="button"
+                      onclick="AppActions.generateSuggestedTempPassword()"
+                      class="text-[11px] font-extrabold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                    >
+                      Gerar Sugestão
+                    </button>
+                  </div>
+                  <input
+                    id="adm-prov-pass-input"
+                    type="text"
+                    value="${escapeHTML(am.provisionalPasswordNote)}"
+                    placeholder="Ex: Agi@2026 ou orientação de referência"
+                    class="w-full px-3.5 py-2.5 rounded-xl text-sm font-bold bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700"
+                  />
+                </div>
+
+                <div>
+                  <label for="adm-pass-notice-input" class="block text-xs font-extrabold text-slate-700 dark:text-slate-300 mb-1.5">
+                    Mensagem Exibida ao Usuário no Topo do Painel
+                  </label>
+                  <textarea
+                    id="adm-pass-notice-input"
+                    rows="3"
+                    placeholder="Digite a orientação que o usuário verá ao entrar..."
+                    class="w-full px-3.5 py-2.5 rounded-xl text-xs font-semibold bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700"
+                  >${escapeHTML(am.adminPasswordNotice)}</textarea>
+                </div>
+
+                <label class="flex items-center gap-2.5 p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 cursor-pointer">
+                  <input
+                    id="adm-must-change-chk"
+                    type="checkbox"
+                    ${am.mustChangePassword ? 'checked' : ''}
+                    class="w-4 h-4 rounded accent-teal-600"
+                  />
+                  <span class="text-xs font-bold text-slate-700 dark:text-slate-200">
+                    Destacar solicitação para o usuário alterar a senha em "Minha Conta"
+                  </span>
+                </label>
+
+                <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                  <button
+                    type="button"
+                    ${am.busy ? 'disabled' : ''}
+                    onclick="AppActions.clearAdminUserPasswordNotice('${escapeHTML(am.uid)}')"
+                    class="px-3.5 py-2 rounded-xl text-xs font-extrabold text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer disabled:opacity-50"
+                  >
+                    Limpar Aviso Atual
+                  </button>
+
+                  <div class="flex items-center gap-2">
+                    <button type="button" onclick="AppActions.closeAdminPasswordNoticeModal()" class="px-4 py-2.5 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 cursor-pointer">
+                      Cancelar
+                    </button>
+                    <button type="submit" ${am.busy ? 'disabled' : ''} class="px-5 py-2.5 rounded-xl text-xs font-extrabold bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm cursor-pointer disabled:opacity-50">
+                      ${am.busy ? 'Salvando...' : 'Salvar Aviso no Perfil'}
+                    </button>
+                  </div>
+                </div>
+              </form>
+            </div>
+          </div>
+        `;
+      }
+
+      // 5D. Modal Admin: Excluir Perfil e Carteira de Usuário no Firestore
+      if (UI.adminDeleteUserModal && isCurrentUserAdmin()) {
+        const dm = UI.adminDeleteUserModal;
+        html += `
+          <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-xs overflow-y-auto">
+            <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-lg w-full border border-rose-200 dark:border-rose-900/70 shadow-2xl overflow-hidden my-6">
+              <div class="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+                <div class="flex items-center gap-2.5">
+                  <div class="w-9 h-9 rounded-xl bg-rose-50 dark:bg-rose-950 text-rose-600 dark:text-rose-400 flex items-center justify-center">
+                    <i data-lucide="user-x" class="w-5 h-5"></i>
+                  </div>
+                  <div>
+                    <h3 class="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white">
+                      Excluir Usuário do Firestore — ${escapeHTML(dm.username)}
+                    </h3>
+                    <p class="text-[11px] text-slate-500">Função atual: ${dm.role === 'admin' ? 'Administrador' : 'Usuário Comum'}</p>
+                  </div>
+                </div>
+                <button type="button" onclick="AppActions.closeAdminDeleteUserModal()" class="text-slate-400 hover:text-slate-600 cursor-pointer">✕</button>
+              </div>
+
+              <form onsubmit="AppActions.executeAdminDeleteUser(event)" class="p-6 space-y-4">
+                <div class="p-3.5 rounded-xl bg-rose-50/70 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800/80 text-xs text-rose-900 dark:text-rose-200 space-y-1.5">
+                  <strong class="font-extrabold block">O que será apagado imediatamente no Firestore:</strong>
+                  <ul class="list-disc list-inside space-y-1 text-[11px]">
+                    <li>Perfil da conta <code>users/${escapeHTML(dm.uid)}</code></li>
+                    <li>Carteira completa <code>portfolios/${escapeHTML(dm.uid)}</code> (${dm.peopleCount} cliente(s), ${dm.loansCount} empréstimo(s), ${dm.creditorsCount} banco(s) e ${dm.payablesCount} dívida(s))</li>
+                  </ul>
+                </div>
+
+                <div class="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 text-[11px] text-slate-600 dark:text-slate-300 space-y-2 leading-relaxed">
+                  <strong class="text-slate-900 dark:text-white block">Importante sobre liberação do nome de usuário (Firebase Auth):</strong>
+                  <p>
+                    Como o SDK Web no navegador não remove credenciais de terceiros da tabela de login do Firebase Authentication, para liberar o nome <strong>${escapeHTML(dm.username)}</strong> para um novo cadastro futuro, exclua também este registro em <em>Firebase Console → Authentication → Users</em>:
+                  </p>
+                  <div class="flex flex-wrap items-center gap-2 pt-0.5">
+                    <button
+                      type="button"
+                      onclick="AppActions.copyTextQuick('${escapeHTML(dm.uid)}', 'UID copiado para buscar no Firebase Auth!')"
+                      class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-bold text-slate-800 dark:text-slate-200 cursor-pointer"
+                    >
+                      <i data-lucide="copy" class="w-3 h-3 text-teal-600"></i> Copiar UID
+                    </button>
+                    ${dm.internalEmail ? `
+                      <button
+                        type="button"
+                        onclick="AppActions.copyTextQuick('${escapeHTML(dm.internalEmail)}', 'E-mail interno copiado!')"
+                        class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-bold text-slate-800 dark:text-slate-200 cursor-pointer"
+                      >
+                        <i data-lucide="copy" class="w-3 h-3 text-teal-600"></i> Copiar Identificador Auth
+                      </button>
+                    ` : ''}
+                  </div>
+                </div>
+
+                ${dm.error ? `
+                  <div class="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/70 border border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200 text-xs font-bold">
+                    ${escapeHTML(dm.error)}
+                  </div>
+                ` : ''}
+
+                <div class="flex items-center justify-end gap-2 pt-2">
+                  <button type="button" onclick="AppActions.closeAdminDeleteUserModal()" class="px-4 py-2.5 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 cursor-pointer">
+                    Cancelar
+                  </button>
+                  <button type="submit" ${dm.busy ? 'disabled' : ''} class="px-5 py-2.5 rounded-xl text-xs font-extrabold bg-rose-600 hover:bg-rose-500 text-white shadow-sm cursor-pointer disabled:opacity-50 inline-flex items-center gap-1.5">
+                    <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
+                    <span>${dm.busy ? 'Apagando no Firestore...' : 'Confirmar Exclusão no Firestore'}</span>
                   </button>
                 </div>
               </form>
@@ -7286,7 +8331,7 @@ function doPost(e) {
       }
 
       const isAdm = isCurrentUserAdmin();
-      if (!isAdm && UI.activeTab === 'cloud') {
+      if (!isAdm && (UI.activeTab === 'cloud' || UI.activeTab === 'admin')) {
         UI.activeTab = 'dashboard';
       }
 
@@ -7305,7 +8350,12 @@ function doPost(e) {
         { id: 'reports', label: isPay ? 'Relatório de Dívidas' : 'Relatórios p/ Clientes', icon: 'file-check-2' },
         { id: 'simulator', label: 'Simulador', icon: 'calculator' },
         { id: 'backup', label: 'Backup', icon: 'database-backup' },
-        ...(isAdm ? [{ id: 'cloud', label: 'Nuvem e Segurança', icon: 'shield-check' }] : [])
+        ...(isAdm
+          ? [
+              { id: 'admin', label: 'Painel Administrador', icon: 'user-cog' },
+              { id: 'cloud', label: 'Nuvem e Segurança', icon: 'shield-check' }
+            ]
+          : [])
       ];
 
       let bodyHTML = '';
@@ -7315,6 +8365,7 @@ function doPost(e) {
       else if (UI.activeTab === 'reports') bodyHTML = renderReportsTab(portfolio);
       else if (UI.activeTab === 'simulator') bodyHTML = renderSimulatorTab();
       else if (UI.activeTab === 'backup') bodyHTML = renderBackupTab(portfolio);
+      else if (isAdm && UI.activeTab === 'admin') bodyHTML = renderAdminPanelTab();
       else if (isAdm && UI.activeTab === 'cloud') bodyHTML = renderCloudSecurityTab();
       else bodyHTML = renderDashboardTab(portfolio);
 
@@ -7534,7 +8585,45 @@ function doPost(e) {
         </header>
 
         <!-- CONTEÚDO PRINCIPAL -->
-        <main class="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 py-4 sm:py-6 pb-10">
+        <main class="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 py-4 sm:py-6 pb-10 space-y-5">
+          ${UI.userPasswordNotice ? `
+            <div class="p-4 sm:p-5 rounded-2xl bg-amber-50 dark:bg-amber-950/45 border border-amber-300 dark:border-amber-800 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div class="flex items-start gap-3">
+                <div class="w-9 h-9 rounded-xl bg-amber-500 text-white flex items-center justify-center shrink-0 mt-0.5">
+                  <i data-lucide="key-round" class="w-4 h-4"></i>
+                </div>
+                <div class="space-y-1 text-xs">
+                  <span class="text-[10px] font-extrabold uppercase tracking-wider text-amber-700 dark:text-amber-300 block">
+                    Aviso de Segurança do Administrador
+                  </span>
+                  <p class="font-bold text-slate-900 dark:text-white leading-relaxed">
+                    ${escapeHTML(UI.userPasswordNotice.adminPasswordNotice || 'Recomendamos que você atualize sua senha de acesso em Minha Conta.')}
+                  </p>
+                  ${UI.userPasswordNotice.provisionalPasswordNote ? `
+                    <p class="text-amber-900 dark:text-amber-200">
+                      Senha sugerida / referência registrada: <code class="px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-700 font-extrabold">${escapeHTML(UI.userPasswordNotice.provisionalPasswordNote)}</code>
+                    </p>
+                  ` : ''}
+                </div>
+              </div>
+              <div class="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onclick="AppActions.openAccountModal()"
+                  class="px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-extrabold shadow-xs cursor-pointer"
+                >
+                  Alterar Minha Senha Agora
+                </button>
+                <button
+                  type="button"
+                  onclick="AppActions.dismissMyPasswordNotice()"
+                  class="px-3 py-2 rounded-xl bg-white/80 hover:bg-white dark:bg-slate-900 dark:hover:bg-slate-800 border border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-200 text-xs font-bold cursor-pointer"
+                >
+                  Dispensar
+                </button>
+              </div>
+            </div>
+          ` : ''}
           ${bodyHTML}
         </main>
 
