@@ -863,6 +863,7 @@ function doPost(e) {
       finStatusFilter: 'all',  // 'all' | 'paid' | 'pending'
       finCategoryFilter: 'all',
       finSearch: '',
+      finSelectedTxIds: [],
       finBudgetMonth: getTodayISO().slice(0, 7),
       finReportPeriodMode: 'month', // 'month' | 'year' | 'all'
       finReportMonth: getTodayISO().slice(0, 7),
@@ -4361,7 +4362,14 @@ function doPost(e) {
     // AÇÕES DO USUÁRIO (window.AppActions)
     // ============================================================================
     window.AppActions = {
+    function clearFinanceTxSelection() {
+      if (Array.isArray(UI.finSelectedTxIds) && UI.finSelectedTxIds.length > 0) {
+        UI.finSelectedTxIds = [];
+      }
+    }
+
       setTab(tab) {
+        clearFinanceTxSelection();
         if ((tab === 'cloud' || tab === 'admin') && !isCurrentUserAdmin()) {
           showToast('Acesso restrito ao Administrador.', 'error');
           return;
@@ -4459,6 +4467,9 @@ function doPost(e) {
       },
 
       setUI(key, value) {
+        if (key && String(key).startsWith('fin') && key !== 'finSelectedTxIds') {
+          clearFinanceTxSelection();
+        }
         UI[key] = value;
         renderApp();
       },
@@ -6417,6 +6428,7 @@ function doPost(e) {
       },
 
       async setAppModule(targetModule) {
+        clearFinanceTxSelection();
         const nextMod = targetModule === 'finance' ? 'finance' : 'loans';
         UI.appModule = nextMod;
         UI.mobileMenuOpen = false;
@@ -6703,6 +6715,112 @@ function doPost(e) {
         );
       },
 
+      getVisibleFinanceTransactions() {
+        const ov = computeFinanceOverview(UI.finSelectedMonth);
+        const q = (UI.finSearch || '').trim().toLowerCase();
+        return ov.transactions.filter((t) => {
+          if (UI.finAccountFilter !== 'all' && t.accountId !== UI.finAccountFilter && t.toAccountId !== UI.finAccountFilter) {
+            return false;
+          }
+          if (UI.finTxMonthFilter !== 'all' && t.ym !== UI.finTxMonthFilter) return false;
+          if (UI.finKindFilter !== 'all' && t.kind !== UI.finKindFilter) return false;
+          if (UI.finStatusFilter !== 'all' && t.status !== UI.finStatusFilter) return false;
+          if (UI.finCategoryFilter !== 'all' && t.categoryId !== UI.finCategoryFilter) return false;
+          if (q) {
+            const hay = `${t.description} ${t.accountName} ${t.toAccountName} ${t.categoryName} ${formatDateBR(t.date)} ${t.notes}`.toLowerCase();
+            if (!hay.includes(q)) return false;
+          }
+          return true;
+        });
+      },
+
+      toggleFinTxSelection(txId) {
+        const cur = new Set(Array.isArray(UI.finSelectedTxIds) ? UI.finSelectedTxIds : []);
+        if (cur.has(txId)) cur.delete(txId);
+        else cur.add(txId);
+        UI.finSelectedTxIds = Array.from(cur);
+        renderApp();
+      },
+
+      toggleSelectAllVisibleFinTxs() {
+        const visible = window.AppActions.getVisibleFinanceTransactions();
+        const visibleIds = visible.map((t) => t.id);
+        if (visibleIds.length === 0) return;
+
+        const curSet = new Set(Array.isArray(UI.finSelectedTxIds) ? UI.finSelectedTxIds : []);
+        const allVisibleSelected = visibleIds.every((id) => curSet.has(id));
+
+        if (allVisibleSelected) {
+          // Desmarca apenas os visíveis no filtro atual
+          visibleIds.forEach((id) => curSet.delete(id));
+          UI.finSelectedTxIds = Array.from(curSet);
+        } else {
+          // Marca exatamente todos os lançamentos visíveis no filtro atual
+          UI.finSelectedTxIds = [...visibleIds];
+        }
+        renderApp();
+      },
+
+      clearFinTxSelection() {
+        UI.finSelectedTxIds = [];
+        renderApp();
+      },
+
+      confirmBulkDeleteFinTxs() {
+        const visible = window.AppActions.getVisibleFinanceTransactions();
+        const visibleIdSet = new Set(visible.map((t) => t.id));
+        const selectedSet = new Set(Array.isArray(UI.finSelectedTxIds) ? UI.finSelectedTxIds : []);
+        // Garante que apenas itens visíveis no filtro atual sejam excluídos em massa
+        const targets = visible.filter((t) => selectedSet.has(t.id) && visibleIdSet.has(t.id));
+
+        if (targets.length === 0) {
+          showToast('Selecione ao menos um lançamento visível na lista para excluir.', 'error');
+          return;
+        }
+
+        const totalExp = round2(targets.filter((t) => t.kind === 'expense').reduce((s, t) => s + t.amount, 0));
+        const totalInc = round2(targets.filter((t) => t.kind === 'income').reduce((s, t) => s + t.amount, 0));
+        const summaryParts = [];
+        if (totalInc > 0) summaryParts.push(`Entradas: +${formatBRL(totalInc)}`);
+        if (totalExp > 0) summaryParts.push(`Saídas: -${formatBRL(totalExp)}`);
+        const impactText = summaryParts.length > 0 ? ` (${summaryParts.join(' • ')})` : '';
+
+        UI.confirmModal = {
+          title: `Excluir ${targets.length} lançamento(s) selecionado(s)?`,
+          message: `Esta ação removerá permanentemente ${targets.length} lançamento(s) visível(is) no filtro atual${impactText}. Deseja continuar?`,
+          confirmLabel: `Sim, excluir (${targets.length})`,
+          onConfirm: async () => {
+            UI.confirmModal = null;
+            ensureFinanceSeededOnAccess(appState);
+            const fin = normalizeFinanceState(appState.finance, UI.todayISO);
+            const removeIdSet = new Set(targets.map((t) => t.id));
+            const nextTxs = (fin.transactions || []).filter((t) => !removeIdSet.has(t.id));
+
+            // Limpa eventuais referências launchedTxId em gastos fixos caso algum lançamento fixo tenha sido removido
+            const nextBudgets = { ...(fin.budgets || {}) };
+            Object.entries(nextBudgets).forEach(([ymKey, bVal]) => {
+              if (!bVal || !Array.isArray(bVal.fixedExpenses)) return;
+              nextBudgets[ymKey] = {
+                ...bVal,
+                fixedExpenses: bVal.fixedExpenses.map((fe) =>
+                  fe.launchedTxId && removeIdSet.has(fe.launchedTxId)
+                    ? { ...fe, launchedTxId: '' }
+                    : fe
+                )
+              };
+            });
+
+            UI.finSelectedTxIds = [];
+            await window.AppActions.persistFinanceState(
+              { ...fin, transactions: nextTxs, budgets: nextBudgets },
+              `Exclusão em massa de ${targets.length} lançamento(s)`,
+              `${targets.length} lançamento(s) excluído(s) com sucesso!`
+            );
+          }
+        };
+        renderApp();
+      },
+
       confirmDeleteFinTx(txId) {
         ensureFinanceSeededOnAccess(appState);
         const fin = normalizeFinanceState(appState.finance, UI.todayISO);
@@ -6716,6 +6834,7 @@ function doPost(e) {
           onConfirm: async () => {
             UI.confirmModal = null;
             const nextTxs = (fin.transactions || []).filter((t) => t.id !== txId);
+            UI.finSelectedTxIds = (UI.finSelectedTxIds || []).filter((id) => id !== txId);
             await window.AppActions.persistFinanceState(
               { ...fin, transactions: nextTxs },
               `Lançamento "${tx.description}" removido`,
@@ -9772,89 +9891,264 @@ function doPost(e) {
                 <button type="button" onclick="AppActions.triggerFinOfxImport()" class="px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-extrabold cursor-pointer">Importar Extrato OFX</button>
               </div>
             </div>
-          ` : `
-            <div class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-sm overflow-hidden">
-              <div class="overflow-x-auto">
-                <table class="w-full text-left border-collapse text-xs tabular-nums">
-                  <thead>
-                    <tr class="bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800 text-[11px] font-bold uppercase text-slate-500">
-                      <th class="py-3 px-4">Data</th>
-                      <th class="py-3 px-4">Descrição</th>
-                      <th class="py-3 px-4">Conta</th>
-                      <th class="py-3 px-4">Categoria</th>
-                      <th class="py-3 px-4 text-center">Status</th>
-                      <th class="py-3 px-4 text-right">Valor</th>
-                      <th class="py-3 px-4 text-right">Ações</th>
-                    </tr>
-                  </thead>
-                  <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
-                    ${filtered.map((t) => {
-                      const isInc = t.kind === 'income';
-                      const isTr = t.kind === 'transfer';
-                      const amtCls = isInc
-                        ? 'text-emerald-600 dark:text-emerald-400'
-                        : isTr
-                        ? 'text-indigo-600 dark:text-indigo-400'
-                        : 'text-rose-600 dark:text-rose-400';
-                      const prefix = isInc ? '+' : isTr ? '⇄ ' : '-';
-                      const subLbl = getTxSubTypeLabel(t.subType);
-                      const catTh = COLOR_THEMES[t.categoryColor] || COLOR_THEMES.slate;
+          ` : (() => {
+            const visibleIds = filtered.map((x) => x.id);
+            const selSet = new Set(Array.isArray(UI.finSelectedTxIds) ? UI.finSelectedTxIds : []);
+            const selectedVisible = filtered.filter((x) => selSet.has(x.id));
+            const selCount = selectedVisible.length;
+            const allVisibleChecked = visibleIds.length > 0 && selCount === visibleIds.length;
+            const someVisibleChecked = selCount > 0 && !allVisibleChecked;
+            const selTotalAmount = round2(selectedVisible.reduce((s, x) => s + x.amount, 0));
 
-                      return `
-                        <tr class="hover:bg-slate-50/80 dark:hover:bg-slate-800/40 ${t.beforeFromInitDate ? 'opacity-70' : ''}">
-                          <td class="py-3 px-4 font-bold text-slate-900 dark:text-white whitespace-nowrap">${formatDateBR(t.date)}</td>
-                          <td class="py-3 px-4">
-                            <div class="flex flex-wrap items-center gap-1.5">
-                              <strong class="text-slate-900 dark:text-white">${escapeHTML(t.description)}</strong>
-                              ${subLbl ? `<span class="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[10px] font-bold text-slate-600 dark:text-slate-300">${escapeHTML(subLbl)}</span>` : ''}
-                              ${t.source === 'ofx' ? `<span class="px-1.5 py-0.5 rounded bg-teal-50 text-teal-700 dark:bg-teal-950 dark:text-teal-300 text-[10px] font-extrabold">OFX</span>` : ''}
-                              ${t.source === 'fixed_expense' ? `<span class="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300 text-[10px] font-extrabold">Fixo</span>` : ''}
-                              ${t.beforeFromInitDate ? `<span class="px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 dark:bg-amber-950 dark:text-amber-300 text-[10px] font-bold" title="Data anterior ao saldo inicial estipulado (${formatDateBR(t.accountInitDate)}): mantido apenas para histórico sem alterar o saldo base">Ant. Saldo Inicial</span>` : ''}
+            return `
+              <!-- BARRA DE SELEÇÃO & EXCLUSÃO EM MASSA (APENAS LANÇAMENTOS VISÍVEIS NO FILTRO ATUAL) -->
+              ${selCount > 0 ? `
+                <div class="bg-rose-50/95 dark:bg-rose-950/45 border border-rose-200 dark:border-rose-800/80 rounded-2xl px-4 py-3 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3 tabular-nums">
+                  <div class="flex flex-wrap items-center gap-2.5 text-xs">
+                    <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-rose-600 text-white font-extrabold">
+                      <i data-lucide="check-circle-2" class="w-3.5 h-3.5"></i>
+                      ${selCount} selecionado(s)
+                    </span>
+                    <span class="font-bold text-rose-950 dark:text-rose-100">
+                      Soma marcada: <strong>${formatBRL(selTotalAmount)}</strong>
+                    </span>
+                    <span class="text-[11px] text-rose-800/80 dark:text-rose-300/80">
+                      (somente itens visíveis no filtro atual)
+                    </span>
+                  </div>
+
+                  <div class="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onclick="AppActions.clearFinTxSelection()"
+                      class="px-3 py-1.5 rounded-xl bg-white hover:bg-slate-100 dark:bg-slate-900 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 text-xs font-bold cursor-pointer"
+                    >
+                      Limpar seleção
+                    </button>
+                    <button
+                      type="button"
+                      onclick="AppActions.confirmBulkDeleteFinTxs()"
+                      class="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-extrabold shadow-xs cursor-pointer"
+                    >
+                      <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
+                      Excluir selecionados (${selCount})
+                    </button>
+                  </div>
+                </div>
+              ` : ''}
+
+              <!-- CONTROLE RÁPIDO MOBILE (< lg): MARCAR TODOS VISÍVEIS + CARÕES RESPONSIVOS -->
+              <div class="lg:hidden space-y-3">
+                <div class="bg-white dark:bg-slate-900 rounded-2xl px-4 py-3 border border-slate-200/80 dark:border-slate-800 shadow-sm flex items-center justify-between gap-2 text-xs tabular-nums">
+                  <label class="inline-flex items-center gap-2.5 font-extrabold text-slate-800 dark:text-slate-100 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      ${allVisibleChecked ? 'checked' : ''}
+                      onchange="AppActions.toggleSelectAllVisibleFinTxs()"
+                      class="w-4 h-4 rounded accent-rose-600 cursor-pointer shrink-0"
+                    />
+                    <span>${allVisibleChecked ? 'Desmarcar todos' : `Marcar todos visíveis (${filtered.length})`}</span>
+                  </label>
+                  ${selCount > 0 ? `
+                    <button
+                      type="button"
+                      onclick="AppActions.confirmBulkDeleteFinTxs()"
+                      class="px-3 py-1.5 rounded-xl bg-rose-600 text-white text-[11px] font-extrabold cursor-pointer shrink-0"
+                    >
+                      Excluir (${selCount})
+                    </button>
+                  ` : ''}
+                </div>
+
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-3 tabular-nums">
+                  ${filtered.map((t) => {
+                    const isChecked = selSet.has(t.id);
+                    const isInc = t.kind === 'income';
+                    const isTr = t.kind === 'transfer';
+                    const amtCls = isInc
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : isTr
+                      ? 'text-indigo-600 dark:text-indigo-400'
+                      : 'text-rose-600 dark:text-rose-400';
+                    const prefix = isInc ? '+' : isTr ? '⇄ ' : '-';
+                    const subLbl = getTxSubTypeLabel(t.subType);
+                    const catTh = COLOR_THEMES[t.categoryColor] || COLOR_THEMES.slate;
+
+                    return `
+                      <div class="bg-white dark:bg-slate-900 rounded-2xl p-4 border transition-all ${
+                        isChecked
+                          ? 'border-rose-400 dark:border-rose-700 bg-rose-50/30 dark:bg-rose-950/15 ring-1 ring-rose-500/30'
+                          : 'border-slate-200/80 dark:border-slate-800'
+                      } shadow-sm space-y-2.5 ${t.beforeFromInitDate ? 'opacity-75' : ''}">
+                        <div class="flex items-start justify-between gap-2.5">
+                          <label class="inline-flex items-start gap-2.5 min-w-0 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              ${isChecked ? 'checked' : ''}
+                              onchange="AppActions.toggleFinTxSelection('${t.id}')"
+                              class="w-4 h-4 mt-0.5 rounded accent-rose-600 cursor-pointer shrink-0"
+                            />
+                            <div class="min-w-0">
+                              <span class="text-[11px] font-bold text-slate-400 block">${formatDateBR(t.date)} • ${isTr ? `${escapeHTML(t.accountName)} → ${escapeHTML(t.toAccountName)}` : escapeHTML(t.accountName)}</span>
+                              <strong class="text-sm font-extrabold text-slate-900 dark:text-white break-words block mt-0.5">${escapeHTML(t.description)}</strong>
                             </div>
-                            ${t.notes ? `<span class="text-[11px] text-slate-400 block mt-0.5">${escapeHTML(t.notes)}</span>` : ''}
-                          </td>
-                          <td class="py-3 px-4 font-semibold text-slate-700 dark:text-slate-200">
-                            ${isTr ? `${escapeHTML(t.accountName)} → ${escapeHTML(t.toAccountName)}` : escapeHTML(t.accountName)}
-                            ${t.accountExcluded ? `<span class="ml-1 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300 text-[9px] font-extrabold">Fora Orç.</span>` : ''}
-                          </td>
-                          <td class="py-3 px-4">
-                            <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold border ${catTh.badge}">
-                              ${escapeHTML(t.categoryName)}
-                            </span>
-                          </td>
-                          <td class="py-3 px-4 text-center">
-                            <button
-                              type="button"
-                              onclick="AppActions.toggleFinTxStatus('${t.id}')"
-                              title="Clique para alternar entre Realizado e Pendente"
-                              class="px-2.5 py-0.5 rounded-full text-[11px] font-extrabold cursor-pointer ${
-                                t.status === 'paid'
-                                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-950/70 dark:text-emerald-300 dark:border-emerald-800'
-                                  : 'bg-amber-50 text-amber-700 border border-amber-200 dark:bg-amber-950/70 dark:text-amber-300 dark:border-amber-800'
-                              }"
-                            >
-                              ${t.status === 'paid' ? '✓ Realizado' : '⏳ Pendente'}
+                          </label>
+                          <strong class="text-sm font-extrabold ${amtCls} whitespace-nowrap shrink-0">${prefix}${formatBRL(t.amount)}</strong>
+                        </div>
+
+                        <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
+                          <span class="inline-flex items-center px-2 py-0.5 rounded-md font-semibold border ${catTh.badge}">
+                            ${escapeHTML(t.categoryName)}
+                          </span>
+                          ${subLbl ? `<span class="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[10px] font-bold text-slate-600 dark:text-slate-300">${escapeHTML(subLbl)}</span>` : ''}
+                          ${t.source === 'ofx' ? `<span class="px-1.5 py-0.5 rounded bg-teal-50 text-teal-700 dark:bg-teal-950 dark:text-teal-300 text-[10px] font-extrabold">OFX</span>` : ''}
+                          ${t.source === 'fixed_expense' ? `<span class="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300 text-[10px] font-extrabold">Fixo</span>` : ''}
+                          ${t.accountExcluded ? `<span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300 text-[9px] font-extrabold">Fora Orç.</span>` : ''}
+                        </div>
+
+                        ${t.notes ? `<p class="text-[11px] text-slate-400 truncate">${escapeHTML(t.notes)}</p>` : ''}
+
+                        <div class="pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
+                          <button
+                            type="button"
+                            onclick="AppActions.toggleFinTxStatus('${t.id}')"
+                            class="px-2.5 py-1 rounded-full text-[11px] font-extrabold cursor-pointer ${
+                              t.status === 'paid'
+                                ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-950/70 dark:text-emerald-300 dark:border-emerald-800'
+                                : 'bg-amber-50 text-amber-700 border border-amber-200 dark:bg-amber-950/70 dark:text-amber-300 dark:border-amber-800'
+                            }"
+                          >
+                            ${t.status === 'paid' ? '✓ Realizado' : '⏳ Pendente'}
+                          </button>
+
+                          <div class="inline-flex items-center gap-1.5">
+                            <button type="button" onclick="AppActions.openFinTxModal('${t.id}')" class="p-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300 cursor-pointer" title="Editar">
+                              <i data-lucide="edit-3" class="w-3.5 h-3.5"></i>
                             </button>
-                          </td>
-                          <td class="py-3 px-4 text-right font-extrabold ${amtCls} whitespace-nowrap text-sm">${prefix}${formatBRL(t.amount)}</td>
-                          <td class="py-3 px-4 text-right whitespace-nowrap">
-                            <div class="inline-flex items-center gap-1">
-                              <button type="button" onclick="AppActions.openFinTxModal('${t.id}')" class="p-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300 cursor-pointer" title="Editar">
-                                <i data-lucide="edit-3" class="w-3.5 h-3.5"></i>
-                              </button>
-                              <button type="button" onclick="AppActions.confirmDeleteFinTx('${t.id}')" class="p-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400 cursor-pointer" title="Excluir">
-                                <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
-                              </button>
-                            </div>
-                          </td>
-                        </tr>
-                      `;
-                    }).join('')}
-                  </tbody>
-                </table>
+                            <button type="button" onclick="AppActions.confirmDeleteFinTx('${t.id}')" class="p-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400 cursor-pointer" title="Excluir">
+                              <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    `;
+                  }).join('')}
+                </div>
               </div>
-            </div>
-          `}
+
+              <!-- TABELA DESKTOP (lg+): CAIXA GERAL NO CABEÇALHO + CAIXA POR LINHA -->
+              <div class="hidden lg:block bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-sm overflow-hidden">
+                <div class="overflow-x-auto">
+                  <table class="w-full text-left border-collapse text-xs tabular-nums">
+                    <thead>
+                      <tr class="bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800 text-[11px] font-bold uppercase text-slate-500">
+                        <th class="py-3 pl-4 pr-2 w-10 text-center">
+                          <input
+                            id="fin-tx-select-all-desktop"
+                            type="checkbox"
+                            ${allVisibleChecked ? 'checked' : ''}
+                            title="${allVisibleChecked ? 'Desmarcar todos os lançamentos visíveis' : 'Selecionar todos os lançamentos visíveis no filtro atual'}"
+                            onchange="AppActions.toggleSelectAllVisibleFinTxs()"
+                            class="w-4 h-4 rounded accent-rose-600 cursor-pointer"
+                          />
+                        </th>
+                        <th class="py-3 px-3">Data</th>
+                        <th class="py-3 px-4">Descrição</th>
+                        <th class="py-3 px-4">Conta</th>
+                        <th class="py-3 px-4">Categoria</th>
+                        <th class="py-3 px-4 text-center">Status</th>
+                        <th class="py-3 px-4 text-right">Valor</th>
+                        <th class="py-3 px-4 text-right">Ações</th>
+                      </tr>
+                    </thead>
+                    <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+                      ${filtered.map((t) => {
+                        const isChecked = selSet.has(t.id);
+                        const isInc = t.kind === 'income';
+                        const isTr = t.kind === 'transfer';
+                        const amtCls = isInc
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : isTr
+                          ? 'text-indigo-600 dark:text-indigo-400'
+                          : 'text-rose-600 dark:text-rose-400';
+                        const prefix = isInc ? '+' : isTr ? '⇄ ' : '-';
+                        const subLbl = getTxSubTypeLabel(t.subType);
+                        const catTh = COLOR_THEMES[t.categoryColor] || COLOR_THEMES.slate;
+
+                        return `
+                          <tr class="transition-colors ${
+                            isChecked
+                              ? 'bg-rose-50/55 dark:bg-rose-950/25'
+                              : 'hover:bg-slate-50/80 dark:hover:bg-slate-800/40'
+                          } ${t.beforeFromInitDate ? 'opacity-70' : ''}">
+                            <td class="py-3 pl-4 pr-2 text-center">
+                              <input
+                                type="checkbox"
+                                ${isChecked ? 'checked' : ''}
+                                onchange="AppActions.toggleFinTxSelection('${t.id}')"
+                                class="w-4 h-4 rounded accent-rose-600 cursor-pointer"
+                              />
+                            </td>
+                            <td class="py-3 px-3 font-bold text-slate-900 dark:text-white whitespace-nowrap">${formatDateBR(t.date)}</td>
+                            <td class="py-3 px-4">
+                              <div class="flex flex-wrap items-center gap-1.5">
+                                <strong class="text-slate-900 dark:text-white">${escapeHTML(t.description)}</strong>
+                                ${subLbl ? `<span class="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[10px] font-bold text-slate-600 dark:text-slate-300">${escapeHTML(subLbl)}</span>` : ''}
+                                ${t.source === 'ofx' ? `<span class="px-1.5 py-0.5 rounded bg-teal-50 text-teal-700 dark:bg-teal-950 dark:text-teal-300 text-[10px] font-extrabold">OFX</span>` : ''}
+                                ${t.source === 'fixed_expense' ? `<span class="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300 text-[10px] font-extrabold">Fixo</span>` : ''}
+                                ${t.beforeFromInitDate ? `<span class="px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 dark:bg-amber-950 dark:text-amber-300 text-[10px] font-bold" title="Data anterior ao saldo inicial estipulado (${formatDateBR(t.accountInitDate)}): mantido apenas para histórico sem alterar o saldo base">Ant. Saldo Inicial</span>` : ''}
+                              </div>
+                              ${t.notes ? `<span class="text-[11px] text-slate-400 block mt-0.5">${escapeHTML(t.notes)}</span>` : ''}
+                            </td>
+                            <td class="py-3 px-4 font-semibold text-slate-700 dark:text-slate-200">
+                              ${isTr ? `${escapeHTML(t.accountName)} → ${escapeHTML(t.toAccountName)}` : escapeHTML(t.accountName)}
+                              ${t.accountExcluded ? `<span class="ml-1 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300 text-[9px] font-extrabold">Fora Orç.</span>` : ''}
+                            </td>
+                            <td class="py-3 px-4">
+                              <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold border ${catTh.badge}">
+                                ${escapeHTML(t.categoryName)}
+                              </span>
+                            </td>
+                            <td class="py-3 px-4 text-center">
+                              <button
+                                type="button"
+                                onclick="AppActions.toggleFinTxStatus('${t.id}')"
+                                title="Clique para alternar entre Realizado e Pendente"
+                                class="px-2.5 py-0.5 rounded-full text-[11px] font-extrabold cursor-pointer ${
+                                  t.status === 'paid'
+                                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-950/70 dark:text-emerald-300 dark:border-emerald-800'
+                                    : 'bg-amber-50 text-amber-700 border border-amber-200 dark:bg-amber-950/70 dark:text-amber-300 dark:border-amber-800'
+                                }"
+                              >
+                                ${t.status === 'paid' ? '✓ Realizado' : '⏳ Pendente'}
+                              </button>
+                            </td>
+                            <td class="py-3 px-4 text-right font-extrabold ${amtCls} whitespace-nowrap text-sm">${prefix}${formatBRL(t.amount)}</td>
+                            <td class="py-3 px-4 text-right whitespace-nowrap">
+                              <div class="inline-flex items-center gap-1">
+                                <button type="button" onclick="AppActions.openFinTxModal('${t.id}')" class="p-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300 cursor-pointer" title="Editar">
+                                  <i data-lucide="edit-3" class="w-3.5 h-3.5"></i>
+                                </button>
+                                <button type="button" onclick="AppActions.confirmDeleteFinTx('${t.id}')" class="p-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400 cursor-pointer" title="Excluir">
+                                  <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        `;
+                      }).join('')}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+              <script>
+                (function() {
+                  var chk = document.getElementById('fin-tx-select-all-desktop');
+                  if (chk) chk.indeterminate = ${someVisibleChecked ? 'true' : 'false'};
+                })();
+              <\/script>
+            `;
+          })()}
         </div>
       `;
     }
