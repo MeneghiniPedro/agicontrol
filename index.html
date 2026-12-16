@@ -1171,45 +1171,52 @@ function doPost(e) {
 
     let pendingRegistrationUsername = '';
 
-    async function attachAuthenticatedUserSession(user) {
-      try {
-        firestoreUser = user;
-        const uid = user.uid;
-        UI.currentUserUid = uid;
-        UI.syncMode = 'firebase';
-        UI.syncStatus = 'connecting';
-        UI.syncMessage = 'Carregando sua conta...';
+    function withTimeout(promise, ms = 8000, label = 'TIMEOUT') {
+      return Promise.race([
+        promise,
+        new Promise((_, reject) => setTimeout(() => reject(new Error(label)), ms))
+      ]);
+    }
 
+    async function attachAuthenticatedUserSession(user) {
+      firestoreUser = user;
+      const uid = user.uid;
+      UI.currentUserUid = uid;
+      UI.syncMode = 'firebase';
+      UI.syncStatus = 'connecting';
+      UI.syncMessage = 'Carregando sua conta...';
+
+      const fallbackUsername = extractDisplayUsername(pendingRegistrationUsername, user.email || '');
+      const cachedUserPortfolio = loadUserLocalCache(uid);
+
+      try {
         firestoreUserDocRef = doc(firestoreDb, 'users', uid);
         firestorePortfolioRef = doc(firestoreDb, 'portfolios', uid);
 
         // 1. Garante que o documento de perfil users/{uid} exista (todo novo usuário nasce com role: 'user')
-        let userSnap = await getDoc(firestoreUserDocRef);
+        let userSnap = await withTimeout(getDoc(firestoreUserDocRef), 8000, 'USER_DOC_TIMEOUT');
         if (!userSnap.exists()) {
-          const displayUsername = extractDisplayUsername(pendingRegistrationUsername, user.email || '');
           const newProfile = {
-            username: displayUsername,
-            usernameLower: normalizeUsernameSlug(displayUsername),
+            username: fallbackUsername,
+            usernameLower: normalizeUsernameSlug(fallbackUsername),
             role: 'user',
             createdAt: new Date().toISOString(),
             updatedAt: new Date().toISOString()
           };
-          await setDoc(firestoreUserDocRef, newProfile);
-          userSnap = await getDoc(firestoreUserDocRef);
+          await withTimeout(setDoc(firestoreUserDocRef, newProfile), 8000, 'USER_CREATE_TIMEOUT');
+          userSnap = await withTimeout(getDoc(firestoreUserDocRef), 8000, 'USER_RELOAD_TIMEOUT');
         }
         pendingRegistrationUsername = '';
 
         const profileData = userSnap.exists() ? userSnap.data() : { role: 'user' };
-        UI.currentUsername = profileData.username || extractDisplayUsername('', user.email || '');
+        UI.currentUsername = profileData.username || fallbackUsername;
         UI.currentUserRole = profileData.role === 'admin' ? 'admin' : 'user';
 
-        // Se não for admin, jamais permite permanecer na aba Nuvem e Segurança
         if (!isCurrentUserAdmin() && UI.activeTab === 'cloud') {
           UI.activeTab = 'dashboard';
         }
 
-        // 2. Carrega (ou inicializa em branco) a carteira exclusiva portfolios/{uid}
-        const cachedUserPortfolio = loadUserLocalCache(uid);
+        // 2. Carrega cache local imediatamente se disponível e busca atualização na nuvem com timeout
         if (cachedUserPortfolio) {
           appState = cachedUserPortfolio;
           ensureValidSelections();
@@ -1217,22 +1224,26 @@ function doPost(e) {
           appState = createInitialPortfolioState();
         }
 
-        const portSnap = await getDoc(firestorePortfolioRef);
+        const portSnap = await withTimeout(getDoc(firestorePortfolioRef), 8000, 'PORTFOLIO_DOC_TIMEOUT');
         if (!portSnap.exists()) {
-          const emptyInitial = createInitialPortfolioState();
+          const emptyInitial = cachedUserPortfolio || createInitialPortfolioState();
           appState = emptyInitial;
-          await setDoc(firestorePortfolioRef, {
-            ownerUid: uid,
-            payloadJSON: JSON.stringify(emptyInitial),
-            updatedAt: emptyInitial.updatedAt,
-            lastAction: 'Conta criada — carteira em branco'
-          });
+          await withTimeout(
+            setDoc(firestorePortfolioRef, {
+              ownerUid: uid,
+              payloadJSON: JSON.stringify(emptyInitial),
+              updatedAt: emptyInitial.updatedAt,
+              lastAction: cachedUserPortfolio ? 'Cache restaurado na nuvem' : 'Conta criada — carteira em branco'
+            }),
+            8000,
+            'PORTFOLIO_CREATE_TIMEOUT'
+          );
           saveUserLocalCache(uid, emptyInitial);
         } else {
           const pData = portSnap.data();
           const parsedRaw = pData?.payloadJSON ? JSON.parse(pData.payloadJSON) : pData;
           const norm = normalizeOrMigrateState(parsedRaw);
-          appState = norm || createInitialPortfolioState();
+          appState = norm || cachedUserPortfolio || createInitialPortfolioState();
           saveUserLocalCache(uid, appState);
         }
 
@@ -1244,7 +1255,35 @@ function doPost(e) {
         UI.syncStatus = 'synced';
         UI.lastSyncedTime = formatDateTimeBR(appState.updatedAt);
         UI.syncMessage = 'Salvo no Firebase';
+      } catch (err) {
+        console.error('Aviso ao sincronizar sessão com Firestore:', err);
+        pendingRegistrationUsername = '';
+        // Libera a interface sem travar: se houver cache local deste usuário, abre com ele; senão entra com estado inicial e avisa
+        if (!UI.currentUsername) UI.currentUsername = fallbackUsername;
+        if (cachedUserPortfolio) {
+          appState = cachedUserPortfolio;
+        }
+        ensureValidSelections();
+        UI.authInitializing = false;
+        UI.vaultUnlocked = true;
+        UI.vaultBusy = false;
+        UI.syncStatus = 'error';
+        UI.syncMessage = 'Reconectando...';
+      }
+
+      try {
         renderApp();
+      } catch (renderErr) {
+        console.error('Erro ao renderizar painel:', renderErr);
+        UI.authInitializing = false;
+        UI.vaultUnlocked = false;
+        UI.vaultBusy = false;
+        UI.vaultError = 'Ocorreu um erro ao exibir sua carteira. Clique em "Voltar para o Login" ou recarregue a página.';
+        try {
+          const root = document.getElementById('app-root');
+          if (root) root.innerHTML = renderAuthScreenHTML();
+        } catch (ignore) {}
+      }
 
         // 3. Escuta em tempo real mudanças no perfil (ex.: promoção imediata para Admin)
         userRoleUnsubscribe = onSnapshot(
@@ -1768,18 +1807,12 @@ function doPost(e) {
           amortizationTotal: round2(samePersonAndDate.reduce((s, x) => s + x.amortizationPart, 0)),
           interestTotal: round2(samePersonAndDate.reduce((s, x) => s + x.interestPart, 0)),
           items: samePersonAndDate,
-          status: samePersonAndDate.some((x) => i.status === 'overdue')
+          status: samePersonAndDate.some((x) => x.status === 'overdue')
             ? 'overdue'
             : first.dueDate === UI.todayISO
             ? 'today'
             : 'upcoming'
         };
-        // Fix status check on samePersonAndDate
-        nextReceivableGroup.status = samePersonAndDate.some((x) => x.status === 'overdue')
-          ? 'overdue'
-          : first.dueDate === UI.todayISO
-          ? 'today'
-          : 'upcoming';
       }
 
       const chartMonthMap = new Map();
@@ -6933,10 +6966,19 @@ function doPost(e) {
       if (UI.authInitializing) {
         return `
           <div class="min-h-screen flex items-center justify-center p-6 bg-slate-50 dark:bg-slate-950">
-            <div class="flex flex-col items-center gap-3 text-center">
+            <div class="flex flex-col items-center gap-4 text-center max-w-xs">
               ${renderAgiControlLogoSVG('w-14 h-14 animate-pulse')}
-              <p class="text-sm font-extrabold text-slate-800 dark:text-slate-100">AgiControl</p>
-              <p class="text-xs text-slate-500 dark:text-slate-400">Verificando sessão na nuvem...</p>
+              <div>
+                <p class="text-sm font-extrabold text-slate-800 dark:text-slate-100">AgiControl</p>
+                <p class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">Verificando sessão na nuvem...</p>
+              </div>
+              <button
+                type="button"
+                onclick="AppActions.logoutAccount()"
+                class="mt-1 px-3.5 py-2 rounded-xl bg-slate-200/80 hover:bg-slate-300 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold cursor-pointer transition-colors"
+              >
+                Demorando muito? Voltar para o Login
+              </button>
             </div>
           </div>
         `;
