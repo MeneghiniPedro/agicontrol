@@ -394,7 +394,7 @@ function doPost(e) {
 
     const UI = {
       darkMode: window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches,
-      activeTab: 'dashboard', // 'dashboard' | 'clients' | 'schedule' | 'reports' | 'simulator' | 'cloud'
+      activeTab: 'dashboard', // 'dashboard' | 'clients' | 'schedule' | 'reports' | 'simulator' | 'backup' | 'cloud'
       contextPersonId: 'all', // 'all' ou id de uma pessoa específica para filtrar todo o painel
       todayISO: getTodayISO(),
       hoveredChartYm: null,
@@ -456,6 +456,7 @@ function doPost(e) {
       paymentModal: null,      // { mode: 'single'|'batch', title, subtitle, items: [{loanId, instId, label, amount}], total, dueDate, isPaid, receivedDate, note }
       editInstModal: null,     // { loanId, instId, loanName, personName, number, totalCount, dueDate, amount, note }
       cloudModalOpen: false,
+      vaultPasswordModal: null, // { mode: 'decrypt_import' | 'encrypt_export', envelope: {...} | null, filename: '', error: '', busy: false }
       confirmModal: null,      // { title, message, confirmLabel, onConfirm }
 
       toast: null
@@ -3855,17 +3856,82 @@ function doPost(e) {
         showToast('Arquivo index.html baixado! Pronto para enviar ao seu repositório do GitHub Pages.');
       },
 
+      openEncryptedExportModal() {
+        UI.vaultPasswordModal = {
+          mode: 'encrypt_export',
+          envelope: null,
+          filename: `cofre_backup_${UI.currentUsername || 'carteira'}_${UI.todayISO}.vault.json`,
+          error: '',
+          busy: false
+        };
+        renderApp();
+      },
+
+      closeVaultPasswordModal() {
+        UI.vaultPasswordModal = null;
+        renderApp();
+      },
+
+      async submitVaultPasswordModal(e) {
+        if (e) e.preventDefault();
+        const modal = UI.vaultPasswordModal;
+        if (!modal) return;
+        const pass = (document.getElementById('vpm-password-input')?.value || '').trim();
+        if (!pass) {
+          modal.error = 'Informe a senha para continuar.';
+          renderApp();
+          return;
+        }
+
+        modal.busy = true;
+        modal.error = '';
+        renderApp();
+
+        try {
+          if (modal.mode === 'encrypt_export') {
+            if (pass.length < 4) {
+              modal.busy = false;
+              modal.error = 'Escolha uma senha de pelo menos 4 caracteres para proteger o backup.';
+              renderApp();
+              return;
+            }
+            const env = await encryptStateToEnvelope(appState, pass);
+            const blob = new Blob([JSON.stringify(env, null, 2)], { type: 'application/json' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = modal.filename || `cofre_backup_${UI.todayISO}.vault.json`;
+            a.click();
+            URL.revokeObjectURL(url);
+            UI.vaultPasswordModal = null;
+            renderApp();
+            showToast('Backup Criptografado (.vault.json) exportado com sucesso!');
+            return;
+          }
+
+          if (modal.mode === 'decrypt_import' && modal.envelope) {
+            const decryptedState = await decryptEnvelopeToState(modal.envelope, pass);
+            UI.vaultPasswordModal = null;
+            await persistState(
+              decryptedState,
+              `Carteira restaurada via Backup Criptografado (${modal.filename || '.vault.json'})`,
+              `Backup descriptografado e salvo na sua conta (${decryptedState.people.length} cliente(s) e ${decryptedState.loans.length} contrato(s))!`
+            );
+            return;
+          }
+        } catch (err) {
+          console.error('Erro ao processar senha do backup:', err);
+          if (UI.vaultPasswordModal) {
+            UI.vaultPasswordModal.busy = false;
+            UI.vaultPasswordModal.error =
+              'Senha incorreta para este arquivo .vault.json! Digite a mesma Senha Mestra usada quando você exportou o backup.';
+          }
+          renderApp();
+        }
+      },
+
       async exportEncryptedBackupJSON() {
-        if (!isCurrentUserAdmin()) return;
-        const env = await encryptStateToEnvelope(appState, UI.currentUserUid);
-        const blob = new Blob([JSON.stringify(env, null, 2)], { type: 'application/json' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `cofre_backup_${UI.currentUsername || 'admin'}_${UI.todayISO}.vault.json`;
-        a.click();
-        URL.revokeObjectURL(url);
-        showToast('Backup Criptografado (.vault.json) exportado!');
+        window.AppActions.openEncryptedExportModal();
       },
 
       exportBackupJSON() {
@@ -3876,7 +3942,7 @@ function doPost(e) {
         a.download = `backup_carteira_${UI.currentUsername || 'usuario'}_${UI.todayISO}.json`;
         a.click();
         URL.revokeObjectURL(url);
-        showToast('Backup JSON exportado! Guarde em local seguro.', 'info');
+        showToast('Backup JSON exportado! Guarde em local seguro.', 'success');
       },
 
       triggerImportJSON() {
@@ -3886,29 +3952,53 @@ function doPost(e) {
       handleImportJSON(event) {
         const file = event.target.files?.[0];
         if (!file) return;
+        const fileName = file.name || 'backup.json';
         const reader = new FileReader();
         reader.onload = async (ev) => {
           try {
             const parsed = JSON.parse(ev.target.result);
-            let norm = null;
+
+            // Se o arquivo for um Backup Criptografado (.vault.json com AES-256-GCM):
             if (isEncryptedVaultEnvelope(parsed)) {
-              // Tenta descriptografar caso seja um arquivo .vault.json antigo (pede senha via prompt rápido se necessário)
+              // Tenta primeiro chave automática por UID; se foi gerado com Senha Mestra (versões v8/v9 ou senha customizada), abre modal pedindo a senha!
               try {
-                norm = await decryptEnvelopeToState(parsed, UI.currentUserUid);
+                const autoDec = await decryptEnvelopeToState(parsed, UI.currentUserUid);
+                if (autoDec) {
+                  await persistState(
+                    autoDec,
+                    `Carteira restaurada via Backup Criptografado (${fileName})`,
+                    'Backup criptografado importado e salvo na sua conta!'
+                  );
+                  return;
+                }
               } catch {
-                showToast('Para restaurar seus dados anteriores, importe o arquivo .json aberto que você salvou.', 'error');
+                UI.accountModalOpen = false;
+                UI.vaultPasswordModal = {
+                  mode: 'decrypt_import',
+                  envelope: parsed,
+                  filename: fileName,
+                  error: '',
+                  busy: false
+                };
+                renderApp();
                 return;
               }
-            } else {
-              norm = normalizeOrMigrateState(parsed.data || parsed);
             }
+
+            // Se for um JSON padrão aberto:
+            const norm = normalizeOrMigrateState(parsed.data || parsed);
             if (!norm) {
-              showToast('Arquivo JSON inválido.', 'error');
+              showToast('Arquivo JSON inválido ou formato não reconhecido.', 'error');
               return;
             }
-            await persistState(norm, 'Carteira restaurada via Backup JSON', 'Backup importado e salvo na sua conta do Firebase!');
+            UI.accountModalOpen = false;
+            await persistState(
+              norm,
+              `Carteira restaurada via Backup JSON (${fileName})`,
+              `Backup importado com sucesso (${norm.people.length} cliente(s) e ${norm.loans.length} contrato(s))!`
+            );
           } catch {
-            showToast('Erro ao ler o arquivo JSON.', 'error');
+            showToast('Erro ao ler o arquivo JSON. Verifique se o arquivo é válido.', 'error');
           }
         };
         reader.readAsText(file);
@@ -3943,19 +4033,18 @@ function doPost(e) {
         a.download = `planilha_emprestimos_${UI.currentUsername || 'carteira'}_${UI.todayISO}.csv`;
         a.click();
         URL.revokeObjectURL(url);
-        showToast('Planilha CSV exportada!');
+        showToast('Planilha CSV exportada com sucesso!');
       },
 
       confirmClearEmptyVault() {
-        if (!isCurrentUserAdmin()) return;
         UI.confirmModal = {
-          title: 'Zerar Carteira desta Conta?',
-          message: 'Atenção: isso removerá todos os clientes e contratos salvos na sua conta atual. Exporte um Backup JSON antes se quiser guardar uma cópia.',
-          confirmLabel: 'Sim, zerar carteira',
+          title: 'Zerar Minha Carteira?',
+          message: 'Atenção: isso removerá todos os clientes, contratos e parcelas salvos na sua conta atual. Recomendamos exportar um Backup JSON antes se quiser guardar uma cópia.',
+          confirmLabel: 'Sim, zerar minha carteira',
           onConfirm: async () => {
             UI.confirmModal = null;
             const emptyState = createInitialPortfolioState();
-            await persistState(emptyState, 'Carteira zerada manualmente', 'Carteira zerada com sucesso.');
+            await persistState(emptyState, 'Carteira zerada manualmente pelo usuário', 'Sua carteira foi zerada com sucesso.');
           }
         };
         renderApp();
@@ -5224,7 +5313,154 @@ function doPost(e) {
     }
 
     // ============================================================================
-    // ABA 6: NUVEM E SEGURANÇA (EXCLUSIVA DO ADMINISTRADOR)
+    // ABA 6: BACKUP & DADOS (DISPONÍVEL PARA TODOS OS USUÁRIOS)
+    // ============================================================================
+    function renderBackupTab(portfolio) {
+      const isCloudSynced = UI.syncStatus === 'synced';
+      const lastUpdateStr = formatDateTimeBR(appState.updatedAt) || 'Agora';
+
+      return `
+        <div class="space-y-6">
+          <!-- CABEÇALHO E RESUMO DOS DADOS DA CONTA -->
+          <div class="bg-white dark:bg-slate-900 rounded-2xl p-6 border border-slate-200/80 dark:border-slate-800 shadow-sm space-y-5">
+            <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-slate-100 dark:border-slate-800">
+              <div class="flex items-start gap-3.5">
+                <div class="w-11 h-11 rounded-2xl bg-gradient-to-br from-teal-600 to-emerald-500 text-white flex items-center justify-center shadow-sm shrink-0">
+                  <i data-lucide="database-backup" class="w-5 h-5"></i>
+                </div>
+                <div>
+                  <span class="text-[11px] font-extrabold uppercase tracking-wider text-teal-600 dark:text-teal-400">Gerenciamento de Dados da Conta • ${escapeHTML(UI.currentUsername)}</span>
+                  <h3 class="text-lg font-extrabold text-slate-900 dark:text-white mt-0.5">Central de Backups, Exportação & Restauração</h3>
+                  <p class="text-xs text-slate-500 dark:text-slate-400">Exporte cópias de segurança da sua carteira, importe backups anteriores (<code>.json</code> ou <code>.vault.json</code> criptografado) ou zere seus registros.</p>
+                </div>
+              </div>
+
+              <div class="flex flex-wrap items-center gap-2 shrink-0">
+                <button type="button" onclick="AppActions.syncNow()" class="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs font-bold cursor-pointer">
+                  <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i> Sincronizar Nuvem
+                </button>
+              </div>
+            </div>
+
+            <!-- Resumo Rápido da Carteira Atual -->
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-3.5 text-xs tabular-nums">
+              <div class="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700">
+                <span class="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400 block">Registros na Sua Conta</span>
+                <strong class="text-base font-extrabold text-slate-900 dark:text-white mt-1 block">${appState.people.length} cliente(s) • ${appState.loans.length} contrato(s)</strong>
+                <span class="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 block">${portfolio.totalInstCount} parcela(s) cadastrada(s)</span>
+              </div>
+
+              <div class="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700">
+                <span class="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400 block">Volume Total Contratado</span>
+                <strong class="text-base font-extrabold text-teal-700 dark:text-teal-300 mt-1 block">${formatBRL(portfolio.totalContracted)}</strong>
+                <span class="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 block">Recebido: ${formatBRL(portfolio.totalReceived)}</span>
+              </div>
+
+              <div class="p-4 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/80 dark:border-emerald-800/70">
+                <span class="text-[11px] font-extrabold uppercase tracking-wider text-emerald-800 dark:text-emerald-300 block">Sincronização Automática</span>
+                <strong class="text-base font-extrabold ${isCloudSynced ? 'text-emerald-700 dark:text-emerald-300' : 'text-amber-600 dark:text-amber-400'} mt-1 block">${isCloudSynced ? 'Salvo na Nuvem' : 'Sincronizando...'}</strong>
+                <span class="text-[11px] text-emerald-800/80 dark:text-emerald-300/80 mt-0.5 block">Última atualização: ${escapeHTML(lastUpdateStr)}</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- CARTÕES DE AÇÃO: EXPORTAR, IMPORTAR E ZERAR CARTEIRA -->
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
+            <!-- Card 1: Exportar Cópias de Segurança -->
+            <div class="bg-white dark:bg-slate-900 rounded-2xl p-6 border border-slate-200/80 dark:border-slate-800 shadow-sm flex flex-col justify-between space-y-5">
+              <div class="space-y-2">
+                <div class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-teal-50 dark:bg-teal-950/70 text-teal-700 dark:text-teal-300 text-[11px] font-extrabold uppercase tracking-wider">
+                  <i data-lucide="download" class="w-3.5 h-3.5"></i> Exportar Dados
+                </div>
+                <h4 class="text-base font-extrabold text-slate-900 dark:text-white">Salvar Cópia de Segurança no Dispositivo</h4>
+                <p class="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                  Baixe todos os seus clientes, empréstimos e histórico de parcelas. Você pode escolher o formato JSON padrão, o Cofre Criptografado com senha (<code>.vault.json</code>) ou planilha Excel/CSV.
+                </p>
+              </div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <button
+                  type="button"
+                  onclick="AppActions.exportBackupJSON()"
+                  class="flex flex-col items-center justify-center gap-1.5 p-3.5 rounded-xl bg-teal-600 hover:bg-teal-500 text-white text-xs font-extrabold shadow-sm cursor-pointer text-center"
+                >
+                  <i data-lucide="file-json" class="w-4 h-4"></i>
+                  <span>Baixar JSON</span>
+                </button>
+
+                <button
+                  type="button"
+                  onclick="AppActions.exportEncryptedBackupJSON()"
+                  class="flex flex-col items-center justify-center gap-1.5 p-3.5 rounded-xl bg-slate-900 hover:bg-slate-800 dark:bg-slate-800 dark:hover:bg-slate-700 text-white text-xs font-extrabold shadow-sm cursor-pointer text-center"
+                >
+                  <i data-lucide="lock" class="w-4 h-4 text-teal-400"></i>
+                  <span>Backup Cifrado</span>
+                </button>
+
+                <button
+                  type="button"
+                  onclick="AppActions.exportGeneralCSV()"
+                  class="flex flex-col items-center justify-center gap-1.5 p-3.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800/80 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 border border-slate-200 dark:border-slate-700 text-xs font-extrabold cursor-pointer text-center"
+                >
+                  <i data-lucide="file-spreadsheet" class="w-4 h-4 text-emerald-600 dark:text-emerald-400"></i>
+                  <span>Planilha CSV</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Card 2: Importar / Restaurar Backup -->
+            <div class="bg-white dark:bg-slate-900 rounded-2xl p-6 border border-slate-200/80 dark:border-slate-800 shadow-sm flex flex-col justify-between space-y-5">
+              <div class="space-y-2">
+                <div class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-50 dark:bg-amber-950/70 text-amber-700 dark:text-amber-300 text-[11px] font-extrabold uppercase tracking-wider">
+                  <i data-lucide="upload" class="w-3.5 h-3.5"></i> Restaurar Backup
+                </div>
+                <h4 class="text-base font-extrabold text-slate-900 dark:text-white">Importar Arquivo de Backup (<code>.json</code> ou <code>.vault.json</code>)</h4>
+                <p class="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                  Selecione um backup exportado anteriormente. Compatível tanto com arquivos <strong>JSON abertos</strong> quanto com cofres criptografados <strong><code>.vault.json</code></strong> (o sistema solicitará a senha do arquivo automaticamente).
+                </p>
+              </div>
+
+              <div class="space-y-2.5">
+                <button
+                  type="button"
+                  onclick="AppActions.triggerImportJSON()"
+                  class="w-full py-3.5 px-4 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs sm:text-sm font-extrabold shadow-sm cursor-pointer inline-flex items-center justify-center gap-2"
+                >
+                  <i data-lucide="upload-cloud" class="w-4 h-4"></i>
+                  <span>Selecionar Arquivo de Backup (.json / .vault.json)</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- ZONA DE LIMPEZA DA CARTEIRA -->
+          <div class="bg-white dark:bg-slate-900 rounded-2xl p-5 sm:p-6 border border-rose-200/80 dark:border-rose-900/60 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div class="flex items-start gap-3">
+              <div class="w-10 h-10 rounded-xl bg-rose-50 dark:bg-rose-950/70 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0">
+                <i data-lucide="trash-2" class="w-5 h-5"></i>
+              </div>
+              <div>
+                <h4 class="text-sm font-extrabold text-slate-900 dark:text-white">Zerar Carteira da Minha Conta</h4>
+                <p class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Apaga todos os clientes, contratos e parcelas atualmente cadastrados na sua conta para recomeçar em branco. Exporte um backup antes se desejar guardar o histórico.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onclick="AppActions.confirmClearEmptyVault()"
+              class="shrink-0 inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-extrabold shadow-xs cursor-pointer"
+            >
+              <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
+              <span>Zerar Minha Carteira</span>
+            </button>
+          </div>
+        </div>
+      `;
+    }
+
+    // ============================================================================
+    // ABA 7: NUVEM E SEGURANÇA (EXCLUSIVA DO ADMINISTRADOR)
     // ============================================================================
     function renderCloudSecurityTab() {
       if (!isCurrentUserAdmin()) {
@@ -5242,7 +5478,7 @@ function doPost(e) {
 
       return `
         <div class="space-y-6">
-          <!-- PAINEL EXCLUSIVO ADMIN: FIREBASE, CONTA ADMIN & BACKUPS -->
+          <!-- PAINEL EXCLUSIVO ADMIN: INFRAESTRUTURA FIREBASE & SEGURANÇA -->
           <div class="bg-white dark:bg-slate-900 rounded-2xl p-6 border border-slate-200/80 dark:border-slate-800 shadow-sm space-y-5">
             <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-slate-100 dark:border-slate-800">
               <div class="flex items-start gap-3.5">
@@ -5254,8 +5490,8 @@ function doPost(e) {
                     <span class="text-[11px] font-extrabold uppercase tracking-wider text-teal-600 dark:text-teal-400">Painel Exclusivo do Administrador</span>
                     <span class="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300 border border-amber-300 dark:border-amber-800">ADMIN: ${escapeHTML(UI.currentUsername)}</span>
                   </div>
-                  <h3 class="text-lg font-extrabold text-slate-900 dark:text-white mt-0.5">Nuvem Firebase, Segurança & Backups</h3>
-                  <p class="text-xs text-slate-500 dark:text-slate-400">Esta aba é invisível e inacessível para todos os demais usuários cadastrados no sistema.</p>
+                  <h3 class="text-lg font-extrabold text-slate-900 dark:text-white mt-0.5">Infraestrutura na Nuvem & Segurança do Sistema</h3>
+                  <p class="text-xs text-slate-500 dark:text-slate-400">Esta aba é invisível e inacessível para todos os usuários comuns cadastrados no sistema.</p>
                 </div>
               </div>
 
@@ -5266,8 +5502,8 @@ function doPost(e) {
                 <button type="button" onclick="AppActions.syncNow()" class="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs font-bold cursor-pointer">
                   <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i> Sincronizar Firebase
                 </button>
-                <button type="button" onclick="AppActions.logoutAccount()" class="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 text-xs font-extrabold cursor-pointer">
-                  <i data-lucide="log-out" class="w-3.5 h-3.5"></i> Sair da Conta
+                <button type="button" onclick="AppActions.setTab('backup')" class="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs font-bold cursor-pointer">
+                  <i data-lucide="database-backup" class="w-3.5 h-3.5"></i> Ir para Aba Backup
                 </button>
               </div>
             </div>
@@ -5283,40 +5519,13 @@ function doPost(e) {
               <div class="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700">
                 <span class="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400 block">Isolamento Multi-Usuários</span>
                 <strong class="text-sm font-extrabold text-slate-900 dark:text-white mt-1 block">Security Rules por UID</strong>
-                <span class="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 block">Cada usuário acessa apenas a própria carteira</span>
+                <span class="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 block">Validação de Admin via <code>system_secrets/admin_key</code></span>
               </div>
 
               <div class="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700">
-                <span class="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400 block">Resumo da Sua Carteira Admin</span>
-                <strong class="text-sm font-extrabold text-teal-700 dark:text-teal-300 mt-1 block">${appState.people.length} cliente(s) • ${appState.loans.length} contrato(s)</strong>
-                <span class="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 block truncate">UID: <code>${escapeHTML(UI.currentUserUid.slice(0, 14))}...</code></span>
-              </div>
-            </div>
-
-            <!-- Restaurar seu Backup JSON & Exportar Cópias -->
-            <div class="p-4 rounded-xl bg-teal-50/50 dark:bg-slate-800/60 border border-teal-200/80 dark:border-slate-700 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-              <div>
-                <h4 class="text-xs font-extrabold uppercase tracking-wider text-teal-800 dark:text-teal-300 flex items-center gap-1.5">
-                  <i data-lucide="database-backup" class="w-4 h-4"></i>
-                  Importar seu Backup JSON & Exportar Cópias
-                </h4>
-                <p class="text-xs text-slate-600 dark:text-slate-300 mt-1">
-                  Clique em <strong>Importar Backup JSON</strong> ao lado para carregar os clientes e empréstimos do seu arquivo <code>.json</code> diretamente para a sua conta no Firebase!
-                </p>
-              </div>
-              <div class="flex flex-wrap items-center gap-2 shrink-0">
-                <button type="button" onclick="AppActions.triggerImportJSON()" class="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-extrabold shadow-sm cursor-pointer">
-                  <i data-lucide="upload" class="w-4 h-4"></i> Importar Backup JSON
-                </button>
-                <button type="button" onclick="AppActions.exportBackupJSON()" class="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-white hover:bg-slate-100 dark:bg-slate-900 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-bold cursor-pointer">
-                  <i data-lucide="download" class="w-3.5 h-3.5 text-teal-600"></i> Baixar JSON
-                </button>
-                <button type="button" onclick="AppActions.exportGeneralCSV()" class="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-white hover:bg-slate-100 dark:bg-slate-900 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-bold cursor-pointer">
-                  <i data-lucide="file-spreadsheet" class="w-3.5 h-3.5 text-emerald-600"></i> Exportar CSV
-                </button>
-                <button type="button" onclick="AppActions.confirmClearEmptyVault()" class="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-xl bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/40 border border-rose-200/70 dark:border-rose-800/60 text-rose-600 dark:text-rose-400 text-xs font-bold cursor-pointer">
-                  <i data-lucide="trash-2" class="w-3.5 h-3.5"></i> Zerar Carteira
-                </button>
+                <span class="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400 block">Identificação da Conta Admin</span>
+                <strong class="text-sm font-extrabold text-teal-700 dark:text-teal-300 mt-1 block">${escapeHTML(UI.currentUsername)} (Admin)</strong>
+                <span class="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 block truncate">UID: <code>${escapeHTML(UI.currentUserUid)}</code></span>
               </div>
             </div>
           </div>
@@ -5328,7 +5537,7 @@ function doPost(e) {
                 <span class="text-[11px] font-extrabold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">Hospedagem Pública Segura • GitHub Pages</span>
                 <h3 class="text-base font-extrabold text-slate-900 dark:text-white mt-0.5">Gerar arquivo <code>index.html</code> para o GitHub Pages</h3>
                 <p class="text-xs text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">
-                  O arquivo gerado já está conectado ao seu Firebase (<code>${escapeHTML(FIREBASE_CONFIG.projectId)}</code>) e <strong>não contém nenhum dado pessoal no código-fonte</strong>. Lembre-se de adicionar seu domínio <code>seu-usuario.github.io</code> no Firebase em <em>Authentication → Settings → Domínios autorizados</em>.
+                  O arquivo gerado já está conectado ao seu Firebase (<code>${escapeHTML(FIREBASE_CONFIG.projectId)}</code>) e <strong>não contém nenhum dado pessoal no código-fonte</strong>. Lembre-se de autorizar seu domínio <code>seu-usuario.github.io</code> no Firebase em <em>Authentication → Settings → Domínios autorizados</em>.
                 </p>
               </div>
               <div class="flex flex-wrap items-center gap-2 shrink-0">
@@ -5754,17 +5963,15 @@ function doPost(e) {
                   </div>
                 ` : ''}
 
-                <!-- Backup Rápido Pessoal (útil também para qualquer usuário exportar/importar seus próprios dados) -->
-                <div class="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700 space-y-2.5">
-                  <span class="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400 block">Meus Dados & Backup</span>
-                  <div class="grid grid-cols-2 gap-2">
-                    <button type="button" onclick="AppActions.exportBackupJSON()" class="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-bold cursor-pointer">
-                      <i data-lucide="download" class="w-3.5 h-3.5 text-teal-600"></i> Exportar JSON
-                    </button>
-                    <button type="button" onclick="AppActions.triggerImportJSON()" class="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-bold cursor-pointer">
-                      <i data-lucide="upload" class="w-3.5 h-3.5 text-amber-600"></i> Importar JSON
-                    </button>
+                <!-- Atalho Rápido para a Aba Backup -->
+                <div class="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700 flex items-center justify-between gap-2">
+                  <div>
+                    <span class="text-[11px] font-extrabold uppercase tracking-wider text-slate-600 dark:text-slate-300 block">Backups & Restauração</span>
+                    <span class="text-[11px] text-slate-500">Exporte, importe ou zere sua carteira</span>
                   </div>
+                  <button type="button" onclick="AppActions.closeAccountModal(); AppActions.setTab('backup');" class="px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-extrabold text-teal-700 dark:text-teal-300 cursor-pointer shrink-0">
+                    Abrir Aba Backup →
+                  </button>
                 </div>
 
                 <!-- Alterar Senha da Conta -->
@@ -5832,6 +6039,71 @@ function doPost(e) {
                   </button>
                 </div>
               </div>
+            </div>
+          </div>
+        `;
+      }
+
+      // 5B. Modal de Senha para Descriptografar / Criptografar Arquivo .vault.json
+      if (UI.vaultPasswordModal) {
+        const vm = UI.vaultPasswordModal;
+        const isDecrypt = vm.mode === 'decrypt_import';
+        html += `
+          <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-xs">
+            <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-md w-full border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden">
+              <div class="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+                <div class="flex items-center gap-2.5">
+                  <div class="w-9 h-9 rounded-xl bg-teal-50 dark:bg-teal-950 text-teal-600 dark:text-teal-400 flex items-center justify-center">
+                    <i data-lucide="${isDecrypt ? 'unlock' : 'lock'}" class="w-5 h-5"></i>
+                  </div>
+                  <div>
+                    <h3 class="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white">
+                      ${isDecrypt ? 'Descriptografar Backup (.vault.json)' : 'Proteger Backup com Senha'}
+                    </h3>
+                    <p class="text-[11px] text-slate-500 truncate max-w-[260px]">${escapeHTML(vm.filename || '')}</p>
+                  </div>
+                </div>
+                <button type="button" onclick="AppActions.closeVaultPasswordModal()" class="text-slate-400 hover:text-slate-600 cursor-pointer">✕</button>
+              </div>
+
+              <form onsubmit="AppActions.submitVaultPasswordModal(event)" class="p-6 space-y-4">
+                <p class="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                  ${
+                    isDecrypt
+                      ? 'Este arquivo está criptografado com <strong>AES-256-GCM</strong>. Digite a <strong>Senha Mestra</strong> que você usava quando gerou este backup para restaurar seus clientes e empréstimos:'
+                      : 'Defina uma senha para criptografar este arquivo <code>.vault.json</code> com <strong>AES-256-GCM</strong>. Guarde essa senha para poder restaurá-lo depois:'
+                  }
+                </p>
+
+                ${vm.error ? `
+                  <div class="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/70 border border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200 text-xs font-bold">
+                    ${escapeHTML(vm.error)}
+                  </div>
+                ` : ''}
+
+                <div>
+                  <label for="vpm-password-input" class="block text-xs font-extrabold text-slate-700 dark:text-slate-300 mb-1.5">
+                    ${isDecrypt ? 'Senha do Arquivo de Backup' : 'Senha para o Backup'}
+                  </label>
+                  <input
+                    id="vpm-password-input"
+                    type="password"
+                    required
+                    autofocus
+                    placeholder="Digite a senha do backup"
+                    class="w-full px-3.5 py-2.5 rounded-xl text-sm font-bold bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 focus:outline-none focus:ring-2 focus:ring-teal-500"
+                  />
+                </div>
+
+                <div class="flex items-center justify-end gap-2 pt-2">
+                  <button type="button" onclick="AppActions.closeVaultPasswordModal()" class="px-4 py-2.5 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 cursor-pointer">
+                    Cancelar
+                  </button>
+                  <button type="submit" ${vm.busy ? 'disabled' : ''} class="px-5 py-2.5 rounded-xl text-xs font-extrabold bg-teal-600 hover:bg-teal-500 text-white shadow-sm cursor-pointer disabled:opacity-50">
+                    ${vm.busy ? 'Processando...' : isDecrypt ? 'Descriptografar e Importar' : 'Exportar .vault.json'}
+                  </button>
+                </div>
+              </form>
             </div>
           </div>
         `;
@@ -6084,6 +6356,7 @@ function doPost(e) {
         { id: 'schedule', label: 'Cronograma Geral', icon: 'calendar-clock', badge: portfolio.overdueCount || null },
         { id: 'reports', label: 'Relatórios p/ Clientes', icon: 'file-check-2' },
         { id: 'simulator', label: 'Simulador', icon: 'calculator' },
+        { id: 'backup', label: 'Backup', icon: 'database-backup' },
         ...(isAdm ? [{ id: 'cloud', label: 'Nuvem e Segurança', icon: 'shield-check' }] : [])
       ];
 
@@ -6093,6 +6366,7 @@ function doPost(e) {
       else if (UI.activeTab === 'schedule') bodyHTML = renderScheduleTab(portfolio);
       else if (UI.activeTab === 'reports') bodyHTML = renderReportsTab(portfolio);
       else if (UI.activeTab === 'simulator') bodyHTML = renderSimulatorTab();
+      else if (UI.activeTab === 'backup') bodyHTML = renderBackupTab(portfolio);
       else if (isAdm && UI.activeTab === 'cloud') bodyHTML = renderCloudSecurityTab();
       else bodyHTML = renderDashboardTab(portfolio);
 
@@ -6219,7 +6493,7 @@ function doPost(e) {
           ${bodyHTML}
         </main>
 
-        <input id="hidden-json-file" type="file" accept=".json,application/json" onchange="AppActions.handleImportJSON(event)" class="hidden" />
+        <input id="hidden-json-file" type="file" accept=".json,.vault.json,application/json" onchange="AppActions.handleImportJSON(event)" class="hidden" />
         ${renderModals()}
       `;
 
