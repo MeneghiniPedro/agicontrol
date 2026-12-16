@@ -152,6 +152,7 @@
       createUserWithEmailAndPassword,
       signOut,
       updatePassword,
+      deleteUser,
       EmailAuthProvider,
       reauthenticateWithCredential
     } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
@@ -161,6 +162,7 @@
       getDoc,
       setDoc,
       updateDoc,
+      deleteDoc,
       deleteField,
       onSnapshot
     } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
@@ -1091,6 +1093,13 @@ function doPost(e) {
       } catch {
         return null;
       }
+    }
+
+    function removeUserLocalCache(uid) {
+      if (!uid) return;
+      try {
+        localStorage.removeItem(`${LOCAL_USER_CACHE_PREFIX}${uid}`);
+      } catch (ignore) {}
     }
 
     function cleanupFirestoreSubscriptions() {
@@ -4369,6 +4378,90 @@ function doPost(e) {
         }
       },
 
+      async submitDeleteMyAccount(e) {
+        e.preventDefault();
+        if (!firestoreUser || !firestoreUser.email) return;
+
+        const passInput = document.getElementById('acc-delete-confirm-pass');
+        const curPass = (passInput?.value || '').trim();
+        if (!curPass) {
+          UI.accountMsg = { type: 'error', text: 'Digite sua senha atual para confirmar a exclusão definitiva da conta.' };
+          renderApp();
+          return;
+        }
+
+        const uid = firestoreUser.uid;
+        const deletedUsername = UI.currentUsername || 'Usuário';
+        const userAuthObj = firestoreUser;
+
+        UI.accountBusy = true;
+        UI.accountMsg = null;
+        renderApp();
+
+        try {
+          // 1) Reautentica o usuário logado com a senha atual (se estiver errada, aborta antes de tocar no banco!)
+          const cred = EmailAuthProvider.credential(userAuthObj.email, curPass);
+          await reauthenticateWithCredential(userAuthObj, cred);
+
+          // 2) Encerra imediatamente os listeners onSnapshot e filas de salvamento desta sessão
+          pendingSaveQueue = null;
+          isSavingInProgress = false;
+          cleanupFirestoreSubscriptions();
+
+          // 3) Apaga exclusivamente a carteira (portfolios/{uid}) e o perfil (users/{uid}) do usuário logado no Firestore
+          // (Preserva system_secrets/admin_key e todas as demais contas intactas!)
+          const myPortfolioDoc = doc(firestoreDb, 'portfolios', uid);
+          const myUserDoc = doc(firestoreDb, 'users', uid);
+          await deleteDoc(myPortfolioDoc);
+          await deleteDoc(myUserDoc);
+
+          // 4) Exclui a conta no Firebase Authentication, liberando o nome de usuário para novo cadastro
+          await deleteUser(userAuthObj);
+
+          // 5) Limpa cache local específico deste UID e reseta estado em memória
+          removeUserLocalCache(uid);
+          firestoreUser = null;
+          appState = createInitialPortfolioState();
+          UI.accountBusy = false;
+          UI.accountModalOpen = false;
+          UI.accountMsg = null;
+          UI.mobileMenuOpen = false;
+          UI.vaultUnlocked = false;
+          UI.currentUserUid = '';
+          UI.currentUsername = '';
+          UI.currentUserRole = 'user';
+          UI.activeTab = 'dashboard';
+          UI.authMode = 'login';
+          UI.vaultError = '';
+          UI.vaultNotice = `A conta "${deletedUsername}" e todos os seus dados foram excluídos permanentemente. O nome de usuário está livre.`;
+          renderApp();
+        } catch (err) {
+          console.error('Erro ao excluir conta:', err);
+          UI.accountBusy = false;
+          const code = String(err?.code || '');
+          if (
+            code === 'auth/wrong-password' ||
+            code === 'auth/invalid-credential'
+          ) {
+            UI.accountMsg = {
+              type: 'error',
+              text: 'Senha atual incorreta! Nenhum dado foi apagado.'
+            };
+          } else if (code === 'permission-denied') {
+            UI.accountMsg = {
+              type: 'error',
+              text: 'Permissão negada no Firestore ao remover o perfil. Verifique se publicou a nova regra de delete em users/{userId}.'
+            };
+          } else {
+            UI.accountMsg = {
+              type: 'error',
+              text: `Não foi possível concluir a exclusão da conta (${code || 'verifique sua conexão'}).`
+            };
+          }
+          renderApp();
+        }
+      },
+
       copyAppsScriptCode() {
         if (!isCurrentUserAdmin()) return;
         copyTextToClipboard(APPS_SCRIPT_TEMPLATE, 'Código Code.gs V4 Blindado copiado!');
@@ -6846,8 +6939,45 @@ function doPost(e) {
                   </div>
                 `}
 
+                <!-- Zona de Perigo: Exclusão Definitiva da Própria Conta -->
+                <details class="group pt-2 border-t border-slate-100 dark:border-slate-800">
+                  <summary class="text-[11px] font-extrabold text-rose-500 hover:text-rose-600 dark:text-rose-400 dark:hover:text-rose-300 cursor-pointer list-none flex items-center justify-between">
+                    <span class="inline-flex items-center gap-1.5">
+                      <i data-lucide="user-x" class="w-3.5 h-3.5"></i>
+                      Excluir Minha Conta Permanentemente
+                    </span>
+                    <span class="text-[10px] group-open:rotate-180 transition-transform">▼</span>
+                  </summary>
+                  <form onsubmit="AppActions.submitDeleteMyAccount(event)" class="mt-3 p-3.5 rounded-xl bg-rose-50/70 dark:bg-rose-950/25 border border-rose-200/90 dark:border-rose-800/70 space-y-3">
+                    <p class="text-[11px] text-rose-900 dark:text-rose-200 leading-relaxed">
+                      <strong>Ação irreversível:</strong> Todos os dados da sua conta (<strong>${escapeHTML(UI.currentUsername)}</strong>) serão apagados definitivamente da nuvem e este nome de usuário ficará livre para novo cadastro. Exporte um backup antes caso queira guardar uma cópia.
+                    </p>
+                    <div>
+                      <label for="acc-delete-confirm-pass" class="block text-[11px] font-extrabold text-rose-800 dark:text-rose-300 mb-1">
+                        Confirme sua Senha Atual para Excluir *
+                      </label>
+                      <input
+                        id="acc-delete-confirm-pass"
+                        type="password"
+                        required
+                        autocomplete="current-password"
+                        placeholder="Digite sua senha atual"
+                        class="w-full px-3 py-2 rounded-lg text-xs font-bold bg-white dark:bg-slate-900 border border-rose-300 dark:border-rose-700 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-rose-500"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      ${UI.accountBusy ? 'disabled' : ''}
+                      class="w-full py-2.5 px-3 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-extrabold shadow-xs cursor-pointer disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
+                    >
+                      <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
+                      <span>${UI.accountBusy ? 'Excluindo conta...' : 'Confirmar e Excluir Minha Conta'}</span>
+                    </button>
+                  </form>
+                </details>
+
                 <div class="pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between">
-                  <button type="button" onclick="AppActions.logoutAccount()" class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-extrabold bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400 cursor-pointer">
+                  <button type="button" onclick="AppActions.logoutAccount()" class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-extrabold bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 cursor-pointer">
                     <i data-lucide="log-out" class="w-3.5 h-3.5"></i> Sair da Conta
                   </button>
                   <button type="button" onclick="AppActions.closeAccountModal()" class="px-4 py-2 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 cursor-pointer">
