@@ -171,8 +171,105 @@
 
     const USERNAME_INTERNAL_DOMAIN = '@usuarios.gestaoemprestimos.app';
     const LOCAL_USER_CACHE_PREFIX = 'gestao_emp_fb_cache_v10_';
+    const WELCOME_LOCAL_PREFIX = 'agicontrol_welcome_dismissed_v18_';
     const LOCAL_URL_KEY = 'gestao_emprestimos_cloud_url_v2';
     const PBKDF2_ITERATIONS = 150000;
+
+    // Mapa reverso Windows-1252 (0x80..0x9F) para recuperar bytes originais quando UTF-8 foi lido como Latin1/CP1252
+    const CP1252_UNICODE_TO_BYTE = {
+      0x20AC: 0x80, 0x201A: 0x82, 0x0192: 0x83, 0x201E: 0x84, 0x2026: 0x85,
+      0x2020: 0x86, 0x2021: 0x87, 0x02C6: 0x88, 0x2030: 0x89, 0x0160: 0x8A,
+      0x2039: 0x8B, 0x0152: 0x8C, 0x017D: 0x8E, 0x2018: 0x91, 0x2019: 0x92,
+      0x201C: 0x93, 0x201D: 0x94, 0x2022: 0x95, 0x2013: 0x96, 0x2014: 0x97,
+      0x02DC: 0x98, 0x2122: 0x99, 0x0161: 0x9A, 0x203A: 0x9B, 0x0153: 0x9C,
+      0x017E: 0x9E, 0x0178: 0x9F
+    };
+
+    function repairMojibakeUTF8(inputStr) {
+      const str = String(inputStr ?? '');
+      if (!str || (!str.includes('Ã') && !str.includes('Â') && !str.includes('â€'))) {
+        return str;
+      }
+      try {
+        const bytes = new Uint8Array(str.length);
+        for (let i = 0; i < str.length; i++) {
+          const cp = str.charCodeAt(i);
+          if (cp <= 0xFF) {
+            bytes[i] = cp;
+          } else if (CP1252_UNICODE_TO_BYTE[cp] !== undefined) {
+            bytes[i] = CP1252_UNICODE_TO_BYTE[cp];
+          } else {
+            return str;
+          }
+        }
+        const decoded = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+        return decoded || str;
+      } catch {
+        return str;
+      }
+    }
+
+    function decodeOFXEntities(rawStr) {
+      const s = String(rawStr ?? '');
+      if (!s.includes('&')) return s;
+      return s
+        .replace(/&amp;/gi, '&')
+        .replace(/&lt;/gi, '<')
+        .replace(/&gt;/gi, '>')
+        .replace(/&quot;/gi, '"')
+        .replace(/&apos;/gi, "'")
+        .replace(/&nbsp;/gi, ' ')
+        .replace(/&#(\d+);/g, (_, dec) => {
+          const code = Number(dec);
+          return isFinite(code) && code > 0 ? String.fromCodePoint(code) : _;
+        })
+        .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => {
+          const code = parseInt(hex, 16);
+          return isFinite(code) && code > 0 ? String.fromCodePoint(code) : _;
+        });
+    }
+
+    function decodeOFXArrayBuffer(arrayBuffer) {
+      const uint8 = new Uint8Array(arrayBuffer || new ArrayBuffer(0));
+      if (uint8.length === 0) return '';
+
+      // Remove BOM UTF-8 se presente
+      const hasUtf8Bom = uint8.length >= 3 && uint8[0] === 0xEF && uint8[1] === 0xBB && uint8[2] === 0xBF;
+      const payload = hasUtf8Bom ? uint8.subarray(3) : uint8;
+
+      // Inspeciona cabeçalho ASCII inicial para ver dicas de CHARSET/ENCODING
+      let headerAscii = '';
+      const maxHead = Math.min(payload.length, 1600);
+      for (let i = 0; i < maxHead; i++) {
+        headerAscii += String.fromCharCode(payload[i] & 0x7F);
+      }
+      const declaresUtf8 =
+        hasUtf8Bom ||
+        /ENCODING\s*:\s*UTF-?8/i.test(headerAscii) ||
+        /CHARSET\s*:\s*(?:UTF-?8|65001)/i.test(headerAscii) ||
+        /encoding\s*=\s*["']UTF-?8["']/i.test(headerAscii);
+
+      // 1) Tenta sempre UTF-8 estrito primeiro (muitos bancos como Nubank exportam OFX em UTF-8 mesmo com cabeçalho SGML antigo!)
+      try {
+        const strictUtf8 = new TextDecoder('utf-8', { fatal: true }).decode(payload);
+        return repairMojibakeUTF8(strictUtf8);
+      } catch {
+        // Se falhou em UTF-8 estrito, o arquivo contém bytes acentuados single-byte (Windows-1252 / ISO-8859-1)
+      }
+
+      if (declaresUtf8) {
+        try {
+          return repairMojibakeUTF8(new TextDecoder('utf-8').decode(payload));
+        } catch (ignore) {}
+      }
+
+      // 2) Fallback para Windows-1252 / ISO-8859-1 (bancos tradicionais como BB, Itaú, Bradesco, Caixa)
+      try {
+        return new TextDecoder('windows-1252').decode(payload);
+      } catch {
+        return new TextDecoder('iso-8859-1').decode(payload);
+      }
+    }
 
     const COLOR_THEMES = {
       blue: {
@@ -397,7 +494,7 @@
               ym: dt.slice(0, 7),
               amount: Math.max(0, round2(Number(t.amount) || 0)),
               description:
-                t.description ||
+                repairMojibakeUTF8(t.description) ||
                 (kind === 'transfer'
                   ? 'Transferência entre contas'
                   : subType === 'adjustment'
@@ -411,7 +508,7 @@
               status: t.status === 'pending' ? 'pending' : 'paid',
               fitid: t.fitid ? String(t.fitid).trim() : '',
               source: t.source || 'manual',
-              notes: t.notes || ''
+              notes: repairMojibakeUTF8(t.notes || '')
             };
           })
         : [];
@@ -699,6 +796,13 @@ function doPost(e) {
       accountBusy: false,
       accountMsg: null, // { type: 'ok'|'error', text: '' }
       userPasswordNotice: null, // { mustChangePassword, provisionalPasswordNote, adminPasswordNotice, updatedAt, by }
+
+      // Tela de Boas-Vindas & Apresentação em Múltiplas Etapas (Onboarding)
+      welcomeModalOpen: false,
+      welcomeStep: 0, // 0: Visão Geral | 1: Empréstimos | 2: Controle Financeiro | 3: Por Onde Começar
+      welcomeSelectedModule: 'loans', // 'loans' | 'finance'
+      welcomeDontShowAgain: true,
+      welcomeBusy: false,
 
       // Aba Painel Administrador (Exclusiva Admin)
       adminUsersList: [],
@@ -1393,10 +1497,31 @@ function doPost(e) {
       }
     }
 
+    function saveWelcomeDismissedLocal(uid, dismissed = true) {
+      if (!uid) return;
+      try {
+        if (dismissed) {
+          localStorage.setItem(`${WELCOME_LOCAL_PREFIX}${uid}`, '1');
+        } else {
+          localStorage.removeItem(`${WELCOME_LOCAL_PREFIX}${uid}`);
+        }
+      } catch (ignore) {}
+    }
+
+    function loadWelcomeDismissedLocal(uid) {
+      if (!uid) return false;
+      try {
+        return localStorage.getItem(`${WELCOME_LOCAL_PREFIX}${uid}`) === '1';
+      } catch {
+        return false;
+      }
+    }
+
     function removeUserLocalCache(uid) {
       if (!uid) return;
       try {
         localStorage.removeItem(`${LOCAL_USER_CACHE_PREFIX}${uid}`);
+        localStorage.removeItem(`${WELCOME_LOCAL_PREFIX}${uid}`);
       } catch (ignore) {}
     }
 
@@ -1480,6 +1605,8 @@ function doPost(e) {
           UI.adminUsersLoaded = false;
           UI.adminPasswordModal = null;
           UI.adminDeleteUserModal = null;
+          UI.welcomeModalOpen = false;
+          UI.welcomeStep = 0;
           UI.appModule = 'loans';
           UI.activeTab = 'dashboard';
           renderApp();
@@ -1581,6 +1708,30 @@ function doPost(e) {
           const norm = normalizeOrMigrateState(parsedRaw);
           appState = norm || cachedUserPortfolio || createInitialPortfolioState();
           saveUserLocalCache(uid, appState);
+        }
+
+        const preferredMod = profileData.preferredStartModule === 'finance'
+          ? 'finance'
+          : (profileData.preferredStartModule === 'loans' ? 'loans' : '');
+
+        if (preferredMod === 'finance') {
+          UI.appModule = 'finance';
+          UI.activeTab = 'fin_dash';
+          ensureFinanceSeededOnAccess(appState);
+        } else if (preferredMod === 'loans') {
+          UI.appModule = 'loans';
+          UI.activeTab = 'dashboard';
+        }
+
+        const isOnboardingDismissed = Boolean(profileData.onboardingDismissed) || loadWelcomeDismissedLocal(uid);
+        if (profileData.onboardingDismissed) {
+          saveWelcomeDismissedLocal(uid, true);
+        }
+        if (!isOnboardingDismissed) {
+          UI.welcomeModalOpen = true;
+          UI.welcomeStep = 0;
+          UI.welcomeSelectedModule = preferredMod || UI.appModule || 'loans';
+          UI.welcomeDontShowAgain = true;
         }
 
         ensureValidSelections();
@@ -2263,7 +2414,8 @@ function doPost(e) {
 
       const orgMatch = text.match(/<ORG>([^<\r\n]+)/i);
       const fidMatch = text.match(/<BANKID>([^<\r\n]+)/i);
-      const bankName = orgMatch ? orgMatch[1].trim() : (fidMatch ? `Banco ${fidMatch[1].trim()}` : '');
+      const rawBankName = orgMatch ? orgMatch[1].trim() : (fidMatch ? `Banco ${fidMatch[1].trim()}` : '');
+      const bankName = repairMojibakeUTF8(decodeOFXEntities(rawBankName));
 
       const rawBlocks = text.split(/<STMTTRN(?:\s[^>]*)?>/i).slice(1);
       const items = [];
@@ -2274,7 +2426,7 @@ function doPost(e) {
 
         const readTag = (tag) => {
           const m = block.match(new RegExp(`<${tag}>([^<\\r\\n]+)`, 'i'));
-          return m ? m[1].trim() : '';
+          return m ? repairMojibakeUTF8(decodeOFXEntities(m[1])).trim() : '';
         };
 
         const rawAmt = readTag('TRNAMT').replace(/\s+/g, '').replace(',', '.');
@@ -6162,6 +6314,63 @@ function doPost(e) {
       // ======================================================================
       // AÇÕES DO MÓDULO CONTROLE FINANCEIRO (100% INDEPENDENTE DE EMPRÉSTIMOS)
       // ======================================================================
+      // --- TELA DE BOAS-VINDAS / APRESENTAÇÃO EM MÚLTIPLAS ETAPAS (ONBOARDING) ---
+      openWelcomeTour(startStep = 0) {
+        UI.accountModalOpen = false;
+        UI.mobileMenuOpen = false;
+        UI.welcomeModalOpen = true;
+        UI.welcomeStep = Math.max(0, Math.min(3, Number(startStep) || 0));
+        UI.welcomeSelectedModule = UI.appModule || 'loans';
+        UI.welcomeDontShowAgain = true;
+        UI.welcomeBusy = false;
+        renderApp();
+      },
+
+      setWelcomeStep(stepIdx) {
+        UI.welcomeStep = Math.max(0, Math.min(3, Number(stepIdx) || 0));
+        renderApp();
+      },
+
+      selectWelcomeStartModule(mod) {
+        UI.welcomeSelectedModule = mod === 'finance' ? 'finance' : 'loans';
+        renderApp();
+      },
+
+      toggleWelcomeDontShowAgain(checkedVal = null) {
+        UI.welcomeDontShowAgain = checkedVal === null ? !UI.welcomeDontShowAgain : Boolean(checkedVal);
+        renderApp();
+      },
+
+      async finishWelcomeTour(skipDirectly = false) {
+        const chosenModule = skipDirectly
+          ? (UI.appModule || 'loans')
+          : (UI.welcomeSelectedModule === 'finance' ? 'finance' : 'loans');
+        const dontShow = Boolean(UI.welcomeDontShowAgain);
+
+        UI.welcomeBusy = true;
+        renderApp();
+
+        if (UI.currentUserUid) {
+          saveWelcomeDismissedLocal(UI.currentUserUid, dontShow);
+        }
+
+        if (firestoreUserDocRef && UI.currentUserUid) {
+          try {
+            await updateDoc(firestoreUserDocRef, {
+              onboardingDismissed: dontShow,
+              preferredStartModule: chosenModule,
+              updatedAt: new Date().toISOString()
+            });
+          } catch (err) {
+            console.warn('Aviso ao gravar preferência de boas-vindas no perfil:', err);
+          }
+        }
+
+        UI.welcomeBusy = false;
+        UI.welcomeModalOpen = false;
+        await window.AppActions.setAppModule(chosenModule);
+      },
+
       async setAppModule(targetModule) {
         const nextMod = targetModule === 'finance' ? 'finance' : 'loans';
         UI.appModule = nextMod;
@@ -6495,7 +6704,8 @@ function doPost(e) {
 
         const reader = new FileReader();
         reader.onload = (ev) => {
-          const parsed = parseOFXFileContent(ev.target.result || '');
+          const decodedText = decodeOFXArrayBuffer(ev.target.result);
+          const parsed = parseOFXFileContent(decodedText);
           if (parsed.error) {
             showToast(parsed.error, 'error');
             return;
@@ -6517,7 +6727,7 @@ function doPost(e) {
           };
           renderApp();
         };
-        reader.readAsText(file, 'ISO-8859-1');
+        reader.readAsArrayBuffer(file);
         event.target.value = '';
       },
 
@@ -11447,6 +11657,16 @@ function doPost(e) {
                   </button>
                 </div>
 
+                <div class="p-3.5 rounded-xl bg-teal-50/60 dark:bg-teal-950/25 border border-teal-200/80 dark:border-teal-800/70 flex items-center justify-between gap-2">
+                  <div>
+                    <span class="text-[11px] font-extrabold uppercase tracking-wider text-teal-700 dark:text-teal-300 block">Tour dos Módulos</span>
+                    <span class="text-[11px] text-slate-500 dark:text-slate-400">Reveja a apresentação do sistema</span>
+                  </div>
+                  <button type="button" onclick="AppActions.openWelcomeTour(0)" class="px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-teal-200 dark:border-teal-800 text-xs font-extrabold text-teal-700 dark:text-teal-300 cursor-pointer shrink-0">
+                    Ver Boas-Vindas →
+                  </button>
+                </div>
+
                 <form onsubmit="AppActions.submitChangeAccountPassword(event)" class="space-y-3 pt-1 border-t border-slate-100 dark:border-slate-800">
                   <span class="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400 block">Alterar Minha Senha</span>
                   <div>
@@ -12363,6 +12583,378 @@ function doPost(e) {
         `;
       }
 
+      // 5L. Modal de Boas-Vindas & Apresentação em Múltiplas Etapas / Abas (Primeiro Acesso)
+      if (UI.welcomeModalOpen) {
+        const step = UI.welcomeStep || 0;
+        const selMod = UI.welcomeSelectedModule === 'finance' ? 'finance' : 'loans';
+        const stepsMeta = [
+          { idx: 0, short: '1. Boas-Vindas', icon: 'shield-check' },
+          { idx: 1, short: '2. Empréstimos', icon: 'briefcase' },
+          { idx: 2, short: '3. Financeiro', icon: 'wallet' },
+          { idx: 3, short: '4. Começar', icon: 'check-circle-2' }
+        ];
+
+        let stepContentHTML = '';
+        if (step === 0) {
+          stepContentHTML = `
+            <div class="space-y-5">
+              <div class="p-5 rounded-2xl bg-gradient-to-br from-slate-900 via-slate-800 to-teal-950 text-white border border-slate-700/80 shadow-md">
+                <div class="flex flex-col sm:flex-row sm:items-center gap-4">
+                  ${renderAgiControlLogoSVG('w-14 h-14')}
+                  <div class="space-y-1">
+                    <span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-teal-500/20 border border-teal-400/30 text-teal-200 text-[10px] font-extrabold uppercase tracking-wider">
+                      Bem-vindo(a), ${escapeHTML(UI.currentUsername || 'Usuário')}!
+                    </span>
+                    <h4 class="text-lg sm:text-xl font-extrabold tracking-tight">Dois Módulos Completos em uma Plataforma Única</h4>
+                    <p class="text-xs text-slate-300 leading-relaxed">
+                      O <strong>AgiControl</strong> reúne a gestão profissional de <strong>Empréstimos</strong> e o seu <strong>Controle Financeiro</strong> pessoal/empresarial em ambientes 100% independentes e sincronizados na nuvem.
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div class="p-4 rounded-2xl bg-teal-50/60 dark:bg-teal-950/25 border border-teal-200/80 dark:border-teal-800/70 space-y-2">
+                  <div class="flex items-center gap-2.5">
+                    <div class="w-9 h-9 rounded-xl bg-teal-600 text-white flex items-center justify-center shrink-0">
+                      <i data-lucide="briefcase" class="w-4 h-4"></i>
+                    </div>
+                    <div>
+                      <span class="text-[10px] font-extrabold uppercase text-teal-700 dark:text-teal-300 block">Ambiente 01</span>
+                      <strong class="text-sm font-extrabold text-slate-900 dark:text-white">Módulo Empréstimos</strong>
+                    </div>
+                  </div>
+                  <p class="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                    Controle contratos feitos para <strong>Clientes (A Receber)</strong> e financiamentos tomados em <strong>Meus Bancos (A Pagar)</strong>, com Tabela Price, baixas e extratos PDF A4 / WhatsApp.
+                  </p>
+                </div>
+
+                <div class="p-4 rounded-2xl bg-emerald-50/60 dark:bg-emerald-950/25 border border-emerald-200/80 dark:border-emerald-800/70 space-y-2">
+                  <div class="flex items-center gap-2.5">
+                    <div class="w-9 h-9 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0">
+                      <i data-lucide="wallet" class="w-4 h-4"></i>
+                    </div>
+                    <div>
+                      <span class="text-[10px] font-extrabold uppercase text-emerald-700 dark:text-emerald-300 block">Ambiente 02</span>
+                      <strong class="text-sm font-extrabold text-slate-900 dark:text-white">Controle Financeiro</strong>
+                    </div>
+                  </div>
+                  <p class="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                    Acompanhe saldos bancários, importe extratos <strong>OFX</strong>, gerencie <strong>orçamento por categoria</strong>, <strong>gastos fixos</strong>, dashboards customizáveis e relatórios completos.
+                  </p>
+                </div>
+              </div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                <div class="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700">
+                  <strong class="font-extrabold text-slate-900 dark:text-white flex items-center gap-1.5">
+                    <i data-lucide="layers" class="w-3.5 h-3.5 text-teal-600"></i> 100% Separados
+                  </strong>
+                  <p class="text-[11px] text-slate-500 dark:text-slate-400 mt-1">Alterne no topo entre Empréstimos e Financeiro sem misturar saldos ou menus.</p>
+                </div>
+                <div class="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700">
+                  <strong class="font-extrabold text-slate-900 dark:text-white flex items-center gap-1.5">
+                    <i data-lucide="refresh-cw" class="w-3.5 h-3.5 text-emerald-600"></i> Sincronização Nuvem
+                  </strong>
+                  <p class="text-[11px] text-slate-500 dark:text-slate-400 mt-1">Seus dados ficam salvos em tempo real no Firebase entre computador e celular.</p>
+                </div>
+                <div class="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700">
+                  <strong class="font-extrabold text-slate-900 dark:text-white flex items-center gap-1.5">
+                    <i data-lucide="lock" class="w-3.5 h-3.5 text-indigo-600"></i> Backups Cifrados
+                  </strong>
+                  <p class="text-[11px] text-slate-500 dark:text-slate-400 mt-1">Exporte cópias completas em JSON, planilha CSV ou cofre AES-256 (<code>.vault.json</code>).</p>
+                </div>
+              </div>
+            </div>
+          `;
+        } else if (step === 1) {
+          stepContentHTML = `
+            <div class="space-y-4">
+              <div class="flex items-start gap-3 pb-3 border-b border-slate-100 dark:border-slate-800">
+                <div class="w-11 h-11 rounded-2xl bg-gradient-to-br from-teal-600 to-indigo-600 text-white flex items-center justify-center shadow-sm shrink-0">
+                  <i data-lucide="briefcase" class="w-5 h-5"></i>
+                </div>
+                <div>
+                  <span class="text-[10px] font-extrabold uppercase tracking-wider text-teal-600 dark:text-teal-400">Módulo 01 • Gestão de Contratos</span>
+                  <h4 class="text-base sm:text-lg font-extrabold text-slate-900 dark:text-white">Empréstimos Feitos & Empréstimos Tomados</h4>
+                  <p class="text-xs text-slate-500 dark:text-slate-400">Tudo para gerenciar parcelas, amortização, juros e comprovantes com precisão matemática.</p>
+                </div>
+              </div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                <div class="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700 space-y-1.5">
+                  <strong class="text-sm font-extrabold text-teal-700 dark:text-teal-300 flex items-center gap-1.5">
+                    <i data-lucide="users" class="w-4 h-4"></i> Carteira de Clientes (A Receber)
+                  </strong>
+                  <p class="text-slate-600 dark:text-slate-300 leading-relaxed">
+                    Cadastre clientes, acompanhe parcelas pagas, a vencer ou em atraso e registre baixas individuais ou consolidadas no mês (com suporte a desconto de antecipação).
+                  </p>
+                </div>
+
+                <div class="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700 space-y-1.5">
+                  <strong class="text-sm font-extrabold text-indigo-700 dark:text-indigo-300 flex items-center gap-1.5">
+                    <i data-lucide="landmark" class="w-4 h-4"></i> Meus Bancos (A Pagar)
+                  </strong>
+                  <p class="text-slate-600 dark:text-slate-300 leading-relaxed">
+                    Alterne a chave para <em>Meus Bancos</em> para controlar empréstimos e financiamentos que você tomou, visualizando quanto já amortizou do principal e quanto pagou de juros.
+                  </p>
+                </div>
+
+                <div class="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700 space-y-1.5">
+                  <strong class="text-sm font-extrabold text-slate-900 dark:text-white flex items-center gap-1.5">
+                    <i data-lucide="calculator" class="w-4 h-4 text-teal-600"></i> Simulador Price Bidirecional
+                  </strong>
+                  <p class="text-slate-600 dark:text-slate-300 leading-relaxed">
+                    Simule por taxa mensal (% a.m.) ou por valor de parcela fixa, veja a tabela completa de amortização e converta a simulação em contrato real em 1 clique.
+                  </p>
+                </div>
+
+                <div class="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700 space-y-1.5">
+                  <strong class="text-sm font-extrabold text-slate-900 dark:text-white flex items-center gap-1.5">
+                    <i data-lucide="printer" class="w-4 h-4 text-emerald-600"></i> Extratos Neutros PDF A4 & WhatsApp
+                  </strong>
+                  <p class="text-slate-600 dark:text-slate-300 leading-relaxed">
+                    Gere demonstrativos limpos (sem marca interna) para enviar ao cliente direto no WhatsApp ou baixar em PDF A4 vetorial pronto para impressão.
+                  </p>
+                </div>
+              </div>
+            </div>
+          `;
+        } else if (step === 2) {
+          stepContentHTML = `
+            <div class="space-y-4">
+              <div class="flex items-start gap-3 pb-3 border-b border-slate-100 dark:border-slate-800">
+                <div class="w-11 h-11 rounded-2xl bg-gradient-to-br from-emerald-600 to-teal-600 text-white flex items-center justify-center shadow-sm shrink-0">
+                  <i data-lucide="wallet" class="w-5 h-5"></i>
+                </div>
+                <div>
+                  <span class="text-[10px] font-extrabold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">Módulo 02 • Gestão de Caixa & Patrimônio</span>
+                  <h4 class="text-base sm:text-lg font-extrabold text-slate-900 dark:text-white">Controle Financeiro, Orçamento & Extratos OFX</h4>
+                  <p class="text-xs text-slate-500 dark:text-slate-400">Visão clara de todas as suas contas, receitas, despesas fixas/variáveis e evolução patrimonial.</p>
+                </div>
+              </div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                <div class="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700 space-y-1.5">
+                  <strong class="text-sm font-extrabold text-emerald-700 dark:text-emerald-300 flex items-center gap-1.5">
+                    <i data-lucide="pie-chart" class="w-4 h-4"></i> Dashboards Customizáveis
+                  </strong>
+                  <p class="text-slate-600 dark:text-slate-300 leading-relaxed">
+                    Veja se fechou o mês no positivo ou negativo, gráficos de pizza de receitas e despesas, fluxo de caixa e evolução de patrimônio — podendo remover ou incluir novos dashes.
+                  </p>
+                </div>
+
+                <div class="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700 space-y-1.5">
+                  <strong class="text-sm font-extrabold text-teal-700 dark:text-teal-300 flex items-center gap-1.5">
+                    <i data-lucide="upload-cloud" class="w-4 h-4"></i> Lançamentos & Importação OFX
+                  </strong>
+                  <p class="text-slate-600 dark:text-slate-300 leading-relaxed">
+                    Registre entradas, saídas e transferências neutras entre contas ou importe o arquivo <code>.OFX</code> do seu banco com detecção inteligente de duplicidades.
+                  </p>
+                </div>
+
+                <div class="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700 space-y-1.5">
+                  <strong class="text-sm font-extrabold text-amber-700 dark:text-amber-300 flex items-center gap-1.5">
+                    <i data-lucide="landmark" class="w-4 h-4"></i> Saldo Inicial Datado & "Fora do Orçamento"
+                  </strong>
+                  <p class="text-slate-600 dark:text-slate-300 leading-relaxed">
+                    Defina o saldo inicial de cada conta na data escolhida e marque contas de reserva/caixinhas como <em>Fora do orçamento</em> para não inflar o resumo mensal.
+                  </p>
+                </div>
+
+                <div class="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700 space-y-1.5">
+                  <strong class="text-sm font-extrabold text-indigo-700 dark:text-indigo-300 flex items-center gap-1.5">
+                    <i data-lucide="calendar-clock" class="w-4 h-4"></i> Orçamento, Gastos Fixos & Relatórios
+                  </strong>
+                  <p class="text-slate-600 dark:text-slate-300 leading-relaxed">
+                    Estipule limites por categoria, cadastre seus <strong>Gastos Fixos</strong> ("o que gasta sem fazer nada") e exporte relatórios gerenciais em CSV e PDF A4.
+                  </p>
+                </div>
+              </div>
+            </div>
+          `;
+        } else {
+          stepContentHTML = `
+            <div class="space-y-5">
+              <div class="text-center space-y-1">
+                <span class="text-[11px] font-extrabold uppercase tracking-wider text-teal-600 dark:text-teal-400">Tudo Pronto para Começar</span>
+                <h4 class="text-lg sm:text-xl font-extrabold text-slate-900 dark:text-white">Por qual módulo você deseja iniciar agora?</h4>
+                <p class="text-xs text-slate-500 dark:text-slate-400">Você pode alternar entre os dois módulos a qualquer momento no topo da tela.</p>
+              </div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <button
+                  type="button"
+                  onclick="AppActions.selectWelcomeStartModule('loans')"
+                  class="p-5 rounded-2xl border-2 text-left transition-all cursor-pointer flex flex-col justify-between gap-3 ${
+                    selMod === 'loans'
+                      ? 'border-teal-600 bg-teal-50/60 dark:bg-teal-950/35 dark:border-teal-400 ring-2 ring-teal-500/25'
+                      : 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 hover:border-slate-300 dark:hover:border-slate-700'
+                  }"
+                >
+                  <div class="space-y-2">
+                    <div class="flex items-center justify-between">
+                      <div class="w-10 h-10 rounded-xl bg-teal-600 text-white flex items-center justify-center">
+                        <i data-lucide="briefcase" class="w-5 h-5"></i>
+                      </div>
+                      <span class="px-2.5 py-0.5 rounded-full text-[10px] font-extrabold uppercase ${
+                        selMod === 'loans'
+                          ? 'bg-teal-600 text-white'
+                          : 'bg-slate-200 text-slate-600 dark:bg-slate-700 dark:text-slate-300'
+                      }">${selMod === 'loans' ? '✓ Selecionado' : 'Escolher'}</span>
+                    </div>
+                    <h5 class="text-base font-extrabold text-slate-900 dark:text-white">Módulo Empréstimos</h5>
+                    <p class="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                      Ir para Carteira de Clientes (A Receber), Meus Bancos (A Pagar), Cronograma Geral e Simulador Price.
+                    </p>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onclick="AppActions.selectWelcomeStartModule('finance')"
+                  class="p-5 rounded-2xl border-2 text-left transition-all cursor-pointer flex flex-col justify-between gap-3 ${
+                    selMod === 'finance'
+                      ? 'border-emerald-600 bg-emerald-50/60 dark:bg-emerald-950/35 dark:border-emerald-400 ring-2 ring-emerald-500/25'
+                      : 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 hover:border-slate-300 dark:hover:border-slate-700'
+                  }"
+                >
+                  <div class="space-y-2">
+                    <div class="flex items-center justify-between">
+                      <div class="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center">
+                        <i data-lucide="wallet" class="w-5 h-5"></i>
+                      </div>
+                      <span class="px-2.5 py-0.5 rounded-full text-[10px] font-extrabold uppercase ${
+                        selMod === 'finance'
+                          ? 'bg-emerald-600 text-white'
+                          : 'bg-slate-200 text-slate-600 dark:bg-slate-700 dark:text-slate-300'
+                      }">${selMod === 'finance' ? '✓ Selecionado' : 'Escolher'}</span>
+                    </div>
+                    <h5 class="text-base font-extrabold text-slate-900 dark:text-white">Controle Financeiro</h5>
+                    <p class="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                      Ir para Resumo de Saldos, Lançamentos, Importação OFX, Contas Bancárias, Orçamento & Gastos Fixos.
+                    </p>
+                  </div>
+                </button>
+              </div>
+
+              <label class="flex items-center gap-3 p-4 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  ${UI.welcomeDontShowAgain ? 'checked' : ''}
+                  onchange="AppActions.toggleWelcomeDontShowAgain(this.checked)"
+                  class="w-4 h-4 rounded accent-teal-600 cursor-pointer shrink-0"
+                />
+                <div class="text-xs">
+                  <strong class="font-extrabold text-slate-900 dark:text-white block">Não mostrar esta apresentação novamente nos próximos logins</strong>
+                  <span class="text-[11px] text-slate-500 dark:text-slate-400">Você poderá rever este guia quando quiser clicando no seu perfil em <em>Minha Conta → Ver Boas-Vindas</em>.</span>
+                </div>
+              </label>
+            </div>
+          `;
+        }
+
+        html += `
+          <div class="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-950/75 backdrop-blur-xs overflow-y-auto">
+            <div class="bg-white dark:bg-slate-900 rounded-3xl max-w-2xl w-full border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden my-4">
+              <!-- Navegação Superior em Abas / Etapas -->
+              <div class="px-5 sm:px-6 pt-5 pb-3 border-b border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/80 space-y-3">
+                <div class="flex items-center justify-between gap-2">
+                  <span class="text-[11px] font-extrabold uppercase tracking-wider text-teal-600 dark:text-teal-400">
+                    Apresentação Interativa • Etapa ${step + 1} de 4
+                  </span>
+                  <button
+                    type="button"
+                    onclick="AppActions.finishWelcomeTour(true)"
+                    class="text-xs font-bold text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                  >
+                    Pular apresentação ✕
+                  </button>
+                </div>
+
+                <div class="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                  ${stepsMeta.map((s) => {
+                    const isAct = step === s.idx;
+                    const isDone = step > s.idx;
+                    return `
+                      <button
+                        type="button"
+                        onclick="AppActions.setWelcomeStep(${s.idx})"
+                        class="px-2.5 py-2 rounded-xl text-[11px] font-extrabold inline-flex items-center justify-center gap-1.5 transition-all cursor-pointer border ${
+                          isAct
+                            ? 'bg-slate-900 text-white border-slate-900 dark:bg-teal-600 dark:border-teal-500 shadow-2xs'
+                            : isDone
+                            ? 'bg-teal-50 text-teal-800 border-teal-200 dark:bg-teal-950/50 dark:text-teal-300 dark:border-teal-800'
+                            : 'bg-white dark:bg-slate-800 text-slate-500 dark:text-slate-400 border-slate-200 dark:border-slate-700 hover:text-slate-800'
+                        }"
+                      >
+                        <i data-lucide="${s.icon}" class="w-3.5 h-3.5 shrink-0"></i>
+                        <span class="truncate">${s.short}</span>
+                      </button>
+                    `;
+                  }).join('')}
+                </div>
+              </div>
+
+              <!-- Corpo da Etapa Atual -->
+              <div class="p-5 sm:p-6 max-h-[68vh] overflow-y-auto">
+                ${stepContentHTML}
+              </div>
+
+              <!-- Rodapé de Navegação entre Etapas -->
+              <div class="px-5 sm:px-6 py-4 border-t border-slate-100 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  ${step > 0 ? `
+                    <button
+                      type="button"
+                      onclick="AppActions.setWelcomeStep(${step - 1})"
+                      class="px-4 py-2.5 rounded-xl text-xs font-extrabold bg-slate-200/70 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 cursor-pointer"
+                    >
+                      ← Anterior
+                    </button>
+                  ` : `
+                    <label class="inline-flex items-center gap-2 text-[11px] font-semibold text-slate-500 dark:text-slate-400 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        ${UI.welcomeDontShowAgain ? 'checked' : ''}
+                        onchange="AppActions.toggleWelcomeDontShowAgain(this.checked)"
+                        class="w-3.5 h-3.5 rounded accent-teal-600 cursor-pointer"
+                      />
+                      <span>Não mostrar novamente</span>
+                    </label>
+                  `}
+                </div>
+
+                <div class="flex items-center gap-2">
+                  ${step < 3 ? `
+                    <button
+                      type="button"
+                      onclick="AppActions.setWelcomeStep(${step + 1})"
+                      class="px-5 py-2.5 rounded-xl text-xs font-extrabold bg-teal-600 hover:bg-teal-500 text-white shadow-sm cursor-pointer"
+                    >
+                      Próxima Etapa →
+                    </button>
+                  ` : `
+                    <button
+                      type="button"
+                      ${UI.welcomeBusy ? 'disabled' : ''}
+                      onclick="AppActions.finishWelcomeTour(false)"
+                      class="px-6 py-2.5 rounded-xl text-xs sm:text-sm font-extrabold ${
+                        selMod === 'finance'
+                          ? 'bg-emerald-600 hover:bg-emerald-500'
+                          : 'bg-teal-600 hover:bg-teal-500'
+                      } text-white shadow-md cursor-pointer disabled:opacity-50"
+                    >
+                      ${UI.welcomeBusy ? 'Abrindo...' : `Começar em ${selMod === 'finance' ? 'Controle Financeiro' : 'Empréstimos'} →`}
+                    </button>
+                  `}
+                </div>
+              </div>
+            </div>
+          </div>
+        `;
+      }
+
       // 6. Modal Confirmação
       if (UI.confirmModal) {
         html += `
@@ -12698,93 +13290,56 @@ function doPost(e) {
             <div class="mobile-header-collapsible-inner">
               <!-- FAIXA 1 -->
               <div class="max-w-7xl mx-auto px-3 sm:px-6 py-2.5 flex items-center justify-between gap-2.5 flex-nowrap">
-                <!-- Esquerda: Emblema Vetorial + Nome AgiControl (sem cortes no mobile!) + Controles Desktop -->
-                <div class="flex items-center gap-2.5 min-w-0">
-                  ${renderAgiControlLogoSVG('w-8 h-8 sm:w-9 sm:h-9')}
-                  <div class="min-w-0">
-                    <div class="flex items-center gap-1.5">
-                      <h1 class="text-base font-extrabold text-slate-900 dark:text-white tracking-tight whitespace-nowrap">AgiControl</h1>
-                      <!-- Bolinha discreta de status da nuvem no Mobile -->
-                      <button
-                        type="button"
-                        onclick="AppActions.syncNow()"
-                        title="${escapeHTML(UI.syncMessage || 'Sincronizado')}"
-                        class="lg:hidden w-4 h-4 inline-flex items-center justify-center rounded-full bg-slate-100 dark:bg-slate-800 cursor-pointer shrink-0"
-                      >
-                        <span class="w-2 h-2 rounded-full ${syncDotClass}"></span>
-                      </button>
+                <!-- Esquerda: Emblema Vetorial + Nome AgiControl (shrink-0 p/ jamais cortar!) + Seletor de Módulo Desktop -->
+                <div class="flex items-center gap-3 shrink-0">
+                  <div class="flex items-center gap-2.5 shrink-0">
+                    ${renderAgiControlLogoSVG('w-8 h-8 sm:w-9 sm:h-9')}
+                    <div class="shrink-0">
+                      <div class="flex items-center gap-1.5">
+                        <h1 class="text-base font-extrabold text-slate-900 dark:text-white tracking-tight whitespace-nowrap">AgiControl</h1>
+                        <!-- Bolinha discreta de status da nuvem no Mobile -->
+                        <button
+                          type="button"
+                          onclick="AppActions.syncNow()"
+                          title="${escapeHTML(UI.syncMessage || 'Sincronizado')}"
+                          class="lg:hidden w-4 h-4 inline-flex items-center justify-center rounded-full bg-slate-100 dark:bg-slate-800 cursor-pointer shrink-0"
+                        >
+                          <span class="w-2 h-2 rounded-full ${syncDotClass}"></span>
+                        </button>
+                      </div>
+                      <p class="hidden sm:block text-[10px] font-bold ${isFin ? 'text-emerald-600 dark:text-emerald-400' : isPay ? 'text-indigo-600 dark:text-indigo-400' : 'text-teal-600 dark:text-teal-400'} leading-tight whitespace-nowrap">
+                        ${isFin ? 'Controle Financeiro' : isPay ? 'Meus Bancos • A Pagar' : 'Carteira • A Receber'}
+                      </p>
                     </div>
-                    <p class="hidden sm:block text-[10px] font-bold ${isFin ? 'text-emerald-600 dark:text-emerald-400' : isPay ? 'text-indigo-600 dark:text-indigo-400' : 'text-teal-600 dark:text-teal-400'} leading-tight truncate">
-                      ${isFin ? 'Controle Financeiro' : isPay ? 'Meus Bancos • A Pagar' : 'Carteira • A Receber'}
-                    </p>
                   </div>
 
                   <!-- Seletor de Ambiente: Empréstimos ⇄ Controle Financeiro (Desktop lg+) -->
-                  <div class="hidden lg:inline-flex items-center p-0.5 ml-2 rounded-xl bg-slate-200/80 dark:bg-slate-800 border border-slate-300/70 dark:border-slate-700 shrink-0">
+                  <div class="hidden lg:inline-flex items-center p-0.5 ml-1 rounded-xl bg-slate-200/80 dark:bg-slate-800 border border-slate-300/70 dark:border-slate-700 shrink-0">
                     <button
                       type="button"
                       onclick="AppActions.setAppModule('loans')"
-                      class="px-3 py-1.5 rounded-lg text-xs font-extrabold inline-flex items-center gap-1.5 transition-all cursor-pointer ${
+                      class="px-3 py-1.5 rounded-lg text-xs font-extrabold inline-flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap ${
                         !isFin
                           ? 'bg-slate-900 text-white dark:bg-teal-600 shadow-2xs'
                           : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                       }"
                     >
-                      <i data-lucide="briefcase" class="w-3.5 h-3.5"></i>
+                      <i data-lucide="briefcase" class="w-3.5 h-3.5 shrink-0"></i>
                       <span>Empréstimos</span>
                     </button>
                     <button
                       type="button"
                       onclick="AppActions.setAppModule('finance')"
-                      class="px-3 py-1.5 rounded-lg text-xs font-extrabold inline-flex items-center gap-1.5 transition-all cursor-pointer ${
+                      class="px-3 py-1.5 rounded-lg text-xs font-extrabold inline-flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap ${
                         isFin
                           ? 'bg-emerald-600 text-white shadow-2xs'
                           : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                       }"
                     >
-                      <i data-lucide="wallet" class="w-3.5 h-3.5"></i>
+                      <i data-lucide="wallet" class="w-3.5 h-3.5 shrink-0"></i>
                       <span>Controle Financeiro</span>
                     </button>
                   </div>
-
-                  ${!isFin ? `
-                    <!-- Chave Clientes ⇄ Meus Bancos (Desktop lg+) -->
-                    <div class="hidden lg:inline-flex items-center p-0.5 ml-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 shrink-0">
-                      <button
-                        type="button"
-                        onclick="AppActions.setPortfolioMode('receivables')"
-                        class="px-2.5 py-1.5 rounded-lg text-xs font-extrabold inline-flex items-center gap-1 transition-all cursor-pointer ${
-                          !isPay
-                            ? 'bg-white dark:bg-slate-900 text-teal-700 dark:text-teal-300 shadow-2xs'
-                            : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
-                        }"
-                      >
-                        <i data-lucide="users" class="w-3.5 h-3.5"></i>
-                        <span>Clientes</span>
-                      </button>
-                      <button
-                        type="button"
-                        onclick="AppActions.setPortfolioMode('payables')"
-                        class="px-2.5 py-1.5 rounded-lg text-xs font-extrabold inline-flex items-center gap-1 transition-all cursor-pointer ${
-                          isPay
-                            ? 'bg-white dark:bg-slate-900 text-indigo-700 dark:text-indigo-300 shadow-2xs'
-                            : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
-                        }"
-                      >
-                        <i data-lucide="landmark" class="w-3.5 h-3.5"></i>
-                        <span>Bancos</span>
-                      </button>
-                    </div>
-
-                    <!-- Seletor Global de Filtro (Desktop lg+) -->
-                    <select
-                      onchange="AppActions.setContextPerson(this.value)"
-                      title="Filtrar visão"
-                      class="hidden xl:block ml-1 w-44 h-8 px-2.5 rounded-xl text-xs font-extrabold bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-100 truncate focus:outline-none focus:ring-2 focus:ring-teal-500 cursor-pointer"
-                    >
-                      ${entityContextOptionsHTML}
-                    </select>
-                  ` : ''}
                 </div>
 
                 <!-- Direita: No Mobile apenas "+ Novo" (fora do menu) + Botão Menu ☰ | No Desktop barra completa -->
@@ -12925,27 +13480,69 @@ function doPost(e) {
             </div>
           </div>
 
-          <!-- FAIXA 3: BARRA DE ABAS SEMPRE VISÍVEL -->
-          <div id="top-nav-tabs-scroll" style="-webkit-overflow-scrolling: touch;" class="touch-scroll-x no-scrollbar max-w-7xl mx-auto px-2 sm:px-6 flex items-center gap-1 border-t border-slate-100 dark:border-slate-800/80 overflow-x-auto">
-            ${navTabs.map((t) => {
-              const active = UI.activeTab === t.id;
-              return `
-                <button
-                  type="button"
-                  data-nav-tab="${t.id}"
-                  onclick="AppActions.setTab('${t.id}')"
-                  class="shrink-0 inline-flex items-center gap-1.5 sm:gap-2 px-3 sm:px-3.5 py-2 sm:py-2.5 text-[11px] sm:text-xs font-extrabold border-b-2 whitespace-nowrap transition-all cursor-pointer ${
-                    active
-                      ? activeTabBorderCls
-                      : 'border-transparent text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
-                  }"
+          <!-- FAIXA 3: BARRA DE ABAS SEMPRE VISÍVEL + CONTEXTO DO MÓDULO NO DESKTOP (SEM APERTOS NA FAIXA 1!) -->
+          <div class="max-w-7xl mx-auto px-2 sm:px-6 flex items-center justify-between gap-3 border-t border-slate-100 dark:border-slate-800/80">
+            <div id="top-nav-tabs-scroll" style="-webkit-overflow-scrolling: touch;" class="touch-scroll-x no-scrollbar flex-1 min-w-0 flex items-center gap-1 overflow-x-auto">
+              ${navTabs.map((t) => {
+                const active = UI.activeTab === t.id;
+                return `
+                  <button
+                    type="button"
+                    data-nav-tab="${t.id}"
+                    onclick="AppActions.setTab('${t.id}')"
+                    class="shrink-0 inline-flex items-center gap-1.5 sm:gap-2 px-3 sm:px-3.5 py-2 sm:py-2.5 text-[11px] sm:text-xs font-extrabold border-b-2 whitespace-nowrap transition-all cursor-pointer ${
+                      active
+                        ? activeTabBorderCls
+                        : 'border-transparent text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
+                    }"
+                  >
+                    <i data-lucide="${t.icon}" class="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0"></i>
+                    <span>${t.label}</span>
+                    ${t.badge ? `<span class="px-1.5 py-0.5 rounded-full bg-rose-500 text-white text-[10px] leading-none">${t.badge}</span>` : ''}
+                  </button>
+                `;
+              }).join('')}
+            </div>
+
+            ${!isFin ? `
+              <!-- Controles de Contexto do Módulo Empréstimos no Desktop (lg+) -->
+              <div class="hidden lg:flex items-center gap-2 py-1.5 pl-3 border-l border-slate-200/80 dark:border-slate-800 shrink-0">
+                <div class="inline-flex items-center p-0.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 shrink-0">
+                  <button
+                    type="button"
+                    onclick="AppActions.setPortfolioMode('receivables')"
+                    class="px-2.5 py-1 rounded-lg text-[11px] font-extrabold inline-flex items-center gap-1 transition-all cursor-pointer whitespace-nowrap ${
+                      !isPay
+                        ? 'bg-white dark:bg-slate-900 text-teal-700 dark:text-teal-300 shadow-2xs'
+                        : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                    }"
+                  >
+                    <i data-lucide="users" class="w-3 h-3 shrink-0"></i>
+                    <span>Clientes</span>
+                  </button>
+                  <button
+                    type="button"
+                    onclick="AppActions.setPortfolioMode('payables')"
+                    class="px-2.5 py-1 rounded-lg text-[11px] font-extrabold inline-flex items-center gap-1 transition-all cursor-pointer whitespace-nowrap ${
+                      isPay
+                        ? 'bg-white dark:bg-slate-900 text-indigo-700 dark:text-indigo-300 shadow-2xs'
+                        : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                    }"
+                  >
+                    <i data-lucide="landmark" class="w-3 h-3 shrink-0"></i>
+                    <span>Bancos</span>
+                  </button>
+                </div>
+
+                <select
+                  onchange="AppActions.setContextPerson(this.value)"
+                  title="Filtrar visão por cliente ou banco"
+                  class="w-44 xl:w-52 h-7 px-2.5 rounded-xl text-[11px] font-extrabold bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-100 truncate focus:outline-none focus:ring-2 focus:ring-teal-500 cursor-pointer"
                 >
-                  <i data-lucide="${t.icon}" class="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0"></i>
-                  <span>${t.label}</span>
-                  ${t.badge ? `<span class="px-1.5 py-0.5 rounded-full bg-rose-500 text-white text-[10px] leading-none">${t.badge}</span>` : ''}
-                </button>
-              `;
-            }).join('')}
+                  ${entityContextOptionsHTML}
+                </select>
+              </div>
+            ` : ''}
           </div>
         </header>
 
