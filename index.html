@@ -171,7 +171,7 @@
 
     const USERNAME_INTERNAL_DOMAIN = '@usuarios.gestaoemprestimos.app';
     const LOCAL_USER_CACHE_PREFIX = 'gestao_emp_fb_cache_v10_';
-    const WELCOME_LOCAL_PREFIX = 'agicontrol_welcome_dismissed_v18_';
+    const WELCOME_LOCAL_PREFIX = 'agicontrol_welcome_dismissed_v19_';
     const LOCAL_URL_KEY = 'gestao_emprestimos_cloud_url_v2';
     const PBKDF2_ITERATIONS = 150000;
 
@@ -801,7 +801,7 @@ function doPost(e) {
       welcomeModalOpen: false,
       welcomeStep: 0, // 0: Visão Geral | 1: Empréstimos | 2: Controle Financeiro | 3: Por Onde Começar
       welcomeSelectedModule: 'loans', // 'loans' | 'finance'
-      welcomeDontShowAgain: true,
+      welcomeDontShowAgain: false,
       welcomeBusy: false,
 
       // Aba Painel Administrador (Exclusiva Admin)
@@ -1731,7 +1731,7 @@ function doPost(e) {
           UI.welcomeModalOpen = true;
           UI.welcomeStep = 0;
           UI.welcomeSelectedModule = preferredMod || UI.appModule || 'loans';
-          UI.welcomeDontShowAgain = true;
+          UI.welcomeDontShowAgain = false;
         }
 
         ensureValidSelections();
@@ -6321,7 +6321,7 @@ function doPost(e) {
         UI.welcomeModalOpen = true;
         UI.welcomeStep = Math.max(0, Math.min(3, Number(startStep) || 0));
         UI.welcomeSelectedModule = UI.appModule || 'loans';
-        UI.welcomeDontShowAgain = true;
+        UI.welcomeDontShowAgain = false;
         UI.welcomeBusy = false;
         renderApp();
       },
@@ -12903,7 +12903,7 @@ function doPost(e) {
 
               <!-- Rodapé de Navegação entre Etapas -->
               <div class="px-5 sm:px-6 py-4 border-t border-slate-100 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900 flex flex-wrap items-center justify-between gap-3">
-                <div>
+                <div class="flex flex-wrap items-center gap-3">
                   ${step > 0 ? `
                     <button
                       type="button"
@@ -12912,8 +12912,9 @@ function doPost(e) {
                     >
                       ← Anterior
                     </button>
-                  ` : `
-                    <label class="inline-flex items-center gap-2 text-[11px] font-semibold text-slate-500 dark:text-slate-400 cursor-pointer">
+                  ` : ''}
+                  ${step < 3 ? `
+                    <label class="inline-flex items-center gap-2 text-[11px] font-semibold text-slate-500 dark:text-slate-400 cursor-pointer select-none">
                       <input
                         type="checkbox"
                         ${UI.welcomeDontShowAgain ? 'checked' : ''}
@@ -12922,7 +12923,7 @@ function doPost(e) {
                       />
                       <span>Não mostrar novamente</span>
                     </label>
-                  `}
+                  ` : ''}
                 </div>
 
                 <div class="flex items-center gap-2">
