@@ -108,8 +108,8 @@
         <div class="w-12 h-12 rounded-2xl bg-gradient-to-br from-teal-600 to-emerald-500 text-white flex items-center justify-center font-extrabold text-xl shadow-lg animate-pulse">
           G
         </div>
-        <p class="text-sm font-bold text-slate-700 dark:text-slate-200">Cofre Criptografado — Gestão de Empréstimos</p>
-        <p class="text-xs text-slate-500 dark:text-slate-400">Inicializando proteção criptográfica AES-256-GCM...</p>
+        <p class="text-sm font-bold text-slate-700 dark:text-slate-200">Gestão de Empréstimos — Carteira & Clientes</p>
+        <p class="text-xs text-slate-500 dark:text-slate-400">Conectando ao Firebase Authentication & Firestore...</p>
       </div>
     </div>
   </div>
@@ -122,20 +122,44 @@
   <!-- ====================================================================== -->
   <script type="module">
     // ============================================================================
-    // URL DA NUVEM EMBUTIDA (GITHUB PAGES / WEB) — COFRE CRIPTOGRAFADO E2EE
-    // Mesmo pública no código-fonte, esta URL exige Token SHA-256 no Apps Script V4
-    // e armazena exclusivamente dados cifrados com AES-256-GCM pela sua Senha Mestra.
+    // CONFIGURAÇÃO OFICIAL DO FIREBASE (AUTHENTICATION + CLOUD FIRESTORE)
     // ============================================================================
-    const DEFAULT_CLOUD_URL = "https://script.google.com/macros/s/AKfycbwFAvvT4g9Ajkmuj9YVV6iDyFVeYcn54yUoIdEO4SNIXHTwgRwhFe28kXwu1V4Dktop/exec";
-    const GOOGLE_SCRIPT_URL = DEFAULT_CLOUD_URL; // Compatibilidade retroativa
+    const FIREBASE_CONFIG = {
+      apiKey: "AIzaSyA_yuv4ln0in-0ACvEOr7yEObnewNGZZ5c",
+      authDomain: "gestao-emprestimos-7b916.firebaseapp.com",
+      projectId: "gestao-emprestimos-7b916",
+      storageBucket: "gestao-emprestimos-7b916.firebasestorage.app",
+      messagingSenderId: "1024408438761",
+      appId: "1:1024408438761:web:cb9487792800f1814fed78",
+      measurementId: "G-PDT055NX13"
+    };
+
+    const DEFAULT_CLOUD_URL = "";
+    const GOOGLE_SCRIPT_URL = DEFAULT_CLOUD_URL;
 
     import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
-    import { getAuth, signInAnonymously, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
-    import { getFirestore, doc, getDoc, setDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+    import {
+      getAuth,
+      onAuthStateChanged,
+      signInWithEmailAndPassword,
+      createUserWithEmailAndPassword,
+      signOut,
+      updatePassword,
+      EmailAuthProvider,
+      reauthenticateWithCredential
+    } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+    import {
+      getFirestore,
+      doc,
+      getDoc,
+      setDoc,
+      updateDoc,
+      deleteField,
+      onSnapshot
+    } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
 
-    const LOCAL_ENCRYPTED_VAULT_KEY = 'gestao_emprestimos_vault_e2ee_v4';
-    const LEGACY_LOCAL_BACKUP_KEY = 'gestao_emprestimos_multiclientes_v2';
-    const SESSION_VAULT_PASS_KEY = 'gestao_emprestimos_session_pass_v4';
+    const USERNAME_INTERNAL_DOMAIN = '@usuarios.gestaoemprestimos.app';
+    const LOCAL_USER_CACHE_PREFIX = 'gestao_emp_fb_cache_v10_';
     const LOCAL_URL_KEY = 'gestao_emprestimos_cloud_url_v2';
     const PBKDF2_ITERATIONS = 150000;
 
@@ -375,16 +399,20 @@ function doPost(e) {
       todayISO: getTodayISO(),
       hoveredChartYm: null,
 
-      // Segurança & Cofre Criptografado (GitHub Pages E2EE)
+      // Autenticação Multi-Usuários Firebase & Controle de Permissão (user vs admin)
+      authInitializing: true,
       vaultUnlocked: false,
+      authMode: 'login', // 'login' | 'register'
+      currentUserUid: '',
+      currentUsername: '',
+      currentUserRole: 'user', // 'user' | 'admin'
       vaultBusy: false,
       vaultError: '',
       vaultNotice: '',
       vaultShowPass: false,
-      vaultRememberSession: true,
-      vaultShowUrlConfig: false,
-      vaultDetectedMode: 'unlock', // 'unlock' | 'first_setup'
-      securityModalOpen: false,
+      accountModalOpen: false,
+      accountBusy: false,
+      accountMsg: null, // { type: 'ok'|'error', text: '' }
 
       // Aba Clientes e Contratos
       clientsSelectedPersonId: '',
@@ -434,12 +462,20 @@ function doPost(e) {
     };
 
     let appState = createInitialPortfolioState();
+    let firebaseApp = null;
     let firestoreDb = null;
     let firestoreAuth = null;
     let firestoreUser = null;
-    let firestoreDocRef = null;
+    let firestorePortfolioRef = null;
+    let firestoreUserDocRef = null;
+    let portfolioUnsubscribe = null;
+    let userRoleUnsubscribe = null;
     let isSavingInProgress = false;
     let pendingSaveQueue = null;
+
+    function isCurrentUserAdmin() {
+      return Boolean(UI.vaultUnlocked && UI.currentUserRole === 'admin');
+    }
     function getCurrentScrollY() {
       return Math.max(
         0,
@@ -866,11 +902,37 @@ function doPost(e) {
     }
 
     // ============================================================================
-    // MOTOR DE CRIPTOGRAFIA PONTA A PONTA (WEB CRYPTO API: PBKDF2 + AES-256-GCM)
-    // A Senha Mestra NUNCA fica salva no código-fonte nem é enviada ao servidor.
+    // AUTENTICAÇÃO MULTI-USUÁRIOS POR NOME DE USUÁRIO + FIRESTORE ISOLADO POR CONTA
+    // + CRIPTOGRAFIA OPCIONAL DE BACKUP (.vault.json) + PROMOÇÃO ADMIN NO BANCO
     // ============================================================================
-    let activeVaultPassword = '';
-    let activeVaultAuthToken = ''; // Token derivado por SHA-256 (domínio separado da chave AES)
+    function normalizeUsernameSlug(rawInput) {
+      return String(rawInput || '')
+        .trim()
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/\s+/g, '');
+    }
+
+    function usernameToFirebaseEmail(rawInput) {
+      const trimmed = String(rawInput || '').trim().toLowerCase();
+      if (trimmed.includes('@')) return trimmed;
+      const slug = normalizeUsernameSlug(trimmed).replace(/[^a-z0-9._-]/g, '');
+      if (slug.length < 3) return '';
+      return `${slug}${USERNAME_INTERNAL_DOMAIN}`;
+    }
+
+    function extractDisplayUsername(rawInput, fallbackEmail = '') {
+      const clean = String(rawInput || '').trim();
+      if (clean && !clean.endsWith(USERNAME_INTERNAL_DOMAIN)) return clean;
+      if (fallbackEmail && fallbackEmail.endsWith(USERNAME_INTERNAL_DOMAIN)) {
+        return fallbackEmail.slice(0, -USERNAME_INTERNAL_DOMAIN.length);
+      }
+      if (fallbackEmail && fallbackEmail.includes('@')) {
+        return fallbackEmail.split('@')[0];
+      }
+      return clean || 'Usuário';
+    }
 
     function bytesToBase64(bytes) {
       let bin = '';
@@ -888,15 +950,6 @@ function doPost(e) {
       return out;
     }
 
-    async function deriveApiAuthToken(password) {
-      const enc = new TextEncoder();
-      const material = enc.encode(`GESTAO_EMPRESTIMOS_V4_API_AUTH::${password}::STATIC_DOMAIN_TAG`);
-      const hashBuf = await crypto.subtle.digest('SHA-256', material);
-      return Array.from(new Uint8Array(hashBuf))
-        .map((b) => b.toString(16).padStart(2, '0'))
-        .join('');
-    }
-
     async function deriveAesGcmKey(password, saltBytes, iterations = PBKDF2_ITERATIONS) {
       const enc = new TextEncoder();
       const baseKey = await crypto.subtle.importKey(
@@ -907,12 +960,7 @@ function doPost(e) {
         ['deriveKey']
       );
       return crypto.subtle.deriveKey(
-        {
-          name: 'PBKDF2',
-          salt: saltBytes,
-          iterations,
-          hash: 'SHA-256'
-        },
+        { name: 'PBKDF2', salt: saltBytes, iterations, hash: 'SHA-256' },
         baseKey,
         { name: 'AES-GCM', length: 256 },
         false,
@@ -925,10 +973,10 @@ function doPost(e) {
     }
 
     async function encryptStateToEnvelope(stateObj, password) {
-      if (!password) throw new Error('MISSING_VAULT_PASSWORD');
+      const secret = password || UI.currentUserUid || 'vault_backup_key';
       const salt = crypto.getRandomValues(new Uint8Array(16));
       const iv = crypto.getRandomValues(new Uint8Array(12));
-      const key = await deriveAesGcmKey(password, salt, PBKDF2_ITERATIONS);
+      const key = await deriveAesGcmKey(secret, salt, PBKDF2_ITERATIONS);
       const encoded = new TextEncoder().encode(JSON.stringify(stateObj));
       const cipherBuf = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, encoded);
 
@@ -947,7 +995,6 @@ function doPost(e) {
 
     async function decryptEnvelopeToState(envelope, password) {
       if (!isEncryptedVaultEnvelope(envelope)) throw new Error('NOT_ENCRYPTED_ENVELOPE');
-      if (!password) throw new Error('MISSING_VAULT_PASSWORD');
       const salt = base64ToBytes(envelope.salt);
       const iv = base64ToBytes(envelope.iv);
       const ct = base64ToBytes(envelope.ct);
@@ -965,29 +1012,17 @@ function doPost(e) {
       }
     }
 
-    async function saveLocalFallback(state) {
-      if (!activeVaultPassword) return;
+    function saveUserLocalCache(uid, state) {
+      if (!uid) return;
       try {
-        const env = await encryptStateToEnvelope(state, activeVaultPassword);
-        localStorage.setItem(LOCAL_ENCRYPTED_VAULT_KEY, JSON.stringify(env));
-        localStorage.removeItem(LEGACY_LOCAL_BACKUP_KEY);
+        localStorage.setItem(`${LOCAL_USER_CACHE_PREFIX}${uid}`, JSON.stringify(state));
       } catch (ignore) {}
     }
 
-    function readRawLocalEncryptedEnvelope() {
+    function loadUserLocalCache(uid) {
+      if (!uid) return null;
       try {
-        const raw = localStorage.getItem(LOCAL_ENCRYPTED_VAULT_KEY);
-        if (!raw) return null;
-        const parsed = JSON.parse(raw);
-        return isEncryptedVaultEnvelope(parsed) ? parsed : null;
-      } catch {
-        return null;
-      }
-    }
-
-    function readLegacyPlaintextLocalFallback() {
-      try {
-        const raw = localStorage.getItem(LEGACY_LOCAL_BACKUP_KEY);
+        const raw = localStorage.getItem(`${LOCAL_USER_CACHE_PREFIX}${uid}`);
         if (!raw) return null;
         return normalizeOrMigrateState(JSON.parse(raw));
       } catch {
@@ -995,715 +1030,287 @@ function doPost(e) {
       }
     }
 
-    async function unlockVaultWithPassword(password, rememberSession = true, isAutoSession = false) {
-      UI.vaultBusy = true;
-      UI.vaultError = '';
-      UI.vaultNotice = '';
-      renderApp();
+    function cleanupFirestoreSubscriptions() {
+      if (typeof portfolioUnsubscribe === 'function') {
+        try { portfolioUnsubscribe(); } catch (ignore) {}
+      }
+      if (typeof userRoleUnsubscribe === 'function') {
+        try { userRoleUnsubscribe(); } catch (ignore) {}
+      }
+      portfolioUnsubscribe = null;
+      userRoleUnsubscribe = null;
+      firestorePortfolioRef = null;
+      firestoreUserDocRef = null;
+    }
 
-      try {
-        if (!window.crypto || !window.crypto.subtle) {
-          throw new Error('WEBCRYPTO_UNAVAILABLE');
-        }
+    function mapFirebaseAuthError(err, mode = 'login') {
+      const code = String(err?.code || '');
+      if (code === 'auth/email-already-in-use') {
+        return 'Este nome de usuário já está em uso. Escolha outro nome ou clique em "Entrar".';
+      }
+      if (
+        code === 'auth/invalid-credential' ||
+        code === 'auth/wrong-password' ||
+        code === 'auth/user-not-found'
+      ) {
+        return 'Nome de usuário ou senha incorretos.';
+      }
+      if (code === 'auth/weak-password') {
+        return 'A senha deve ter pelo menos 6 caracteres.';
+      }
+      if (code === 'auth/invalid-email') {
+        return 'Nome de usuário inválido. Use apenas letras, números, ponto, traço ou underline (mín. 3 caracteres).';
+      }
+      if (code === 'auth/too-many-requests') {
+        return 'Muitas tentativas seguidas. Aguarde alguns instantes e tente novamente.';
+      }
+      if (code === 'auth/operation-not-allowed') {
+        return 'O método de login por E-mail/Senha ainda não foi ativado no console do Firebase (Authentication → Sign-in method).';
+      }
+      if (code === 'auth/unauthorized-domain') {
+        return 'Domínio atual ainda não autorizado no Firebase Authentication → Settings → Domínios autorizados.';
+      }
+      if (code === 'auth/network-request-failed') {
+        return 'Falha de conexão com a internet ao comunicar com o Firebase.';
+      }
+      return mode === 'register'
+        ? `Não foi possível concluir o cadastro (${code || 'erro desconhecido'}).`
+        : `Não foi possível entrar (${code || 'erro desconhecido'}).`;
+    }
 
-        const derivedToken = await deriveApiAuthToken(password);
-        const localEncrypted = readRawLocalEncryptedEnvelope();
-        const legacyLocal = readLegacyPlaintextLocalFallback();
+    // Inicializa conexão com o Firebase e escuta sessão em tempo real
+    function initFirebaseEngine() {
+      if (firebaseApp) return;
+      firebaseApp = initializeApp(FIREBASE_CONFIG);
+      firestoreAuth = getAuth(firebaseApp);
+      firestoreDb = getFirestore(firebaseApp);
 
-        // 1. Se houver URL da nuvem configurada, valida/sincroniza prioritariamente com a nuvem
-        if (UI.runtimeGasUrl) {
-          const check = validateAndClassifyCloudUrl(UI.runtimeGasUrl);
-          if (!check.valid) {
-            const invalidErr = new Error('INVALID_URL');
-            invalidErr.diag = check;
-            throw invalidErr;
-          }
+      onAuthStateChanged(firestoreAuth, async (user) => {
+        cleanupFirestoreSubscriptions();
 
-          let remoteData = null;
-          try {
-            remoteData = await cloudReadRaw(UI.runtimeGasUrl, derivedToken);
-          } catch (netErr) {
-            // Se estiver sem internet mas houver cofre local criptografado, tenta abrir offline com a mesma senha!
-            if (localEncrypted) {
-              const offlineState = await decryptEnvelopeToState(localEncrypted, password);
-              activeVaultPassword = password;
-              activeVaultAuthToken = derivedToken;
-              appState = offlineState;
-              UI.vaultUnlocked = true;
-              UI.vaultBusy = false;
-              UI.syncMode = 'gas';
-              UI.syncStatus = 'error';
-              UI.syncMessage = 'Offline (Cofre Local)';
-              if (rememberSession) {
-                try { sessionStorage.setItem(SESSION_VAULT_PASS_KEY, password); } catch (ignore) {}
-              }
-              ensureValidSelections();
-              renderApp();
-              showToast('Cofre aberto offline! Reconecte à internet para sincronizar.', 'info');
-              return true;
-            }
-            throw netErr;
-          }
-
-          if (remoteData && remoteData.unauthorized) {
-            throw new Error('CLOUD_TOKEN_UNAUTHORIZED');
-          }
-
-          if (remoteData && isEncryptedVaultEnvelope(remoteData)) {
-            const decryptedRemote = await decryptEnvelopeToState(remoteData, password);
-            activeVaultPassword = password;
-            activeVaultAuthToken = derivedToken;
-            appState = decryptedRemote;
-            await saveLocalFallback(appState);
-            UI.vaultUnlocked = true;
-            UI.vaultBusy = false;
-            UI.syncMode = 'gas';
-            UI.syncStatus = 'synced';
-            UI.lastSyncedTime = formatDateTimeBR(appState.updatedAt);
-            UI.syncMessage = 'Cofre Cifrado & Salvo';
-            UI.cloudDiag = {
-              status: 'ok',
-              title: 'Cofre AES-256 Conectado e Descriptografado!',
-              message: `Carteira carregada com segurança (${appState.people.length} cliente(s) e ${appState.loans.length} contrato(s)).`,
-              tips: ['Seus dados permanecem criptografados de ponta a ponta na nuvem e no navegador.']
-            };
-            if (rememberSession) {
-              try { sessionStorage.setItem(SESSION_VAULT_PASS_KEY, password); } catch (ignore) {}
-            } else {
-              try { sessionStorage.removeItem(SESSION_VAULT_PASS_KEY); } catch (ignore) {}
-            }
-            ensureValidSelections();
-            renderApp();
-            if (!isAutoSession) showToast('Cofre descriptografado com sucesso!', 'success');
-            return true;
-          }
-
-          // Caso a nuvem tenha dados legados em texto aberto (V2/V3): migra automaticamente para AES-256 + Token SHA-256!
-          const legacyRemote = remoteData && !remoteData.empty ? normalizeOrMigrateState(remoteData) : null;
-          activeVaultPassword = password;
-          activeVaultAuthToken = derivedToken;
-
-          if (legacyRemote) {
-            appState = legacyRemote;
-          } else if (localEncrypted) {
-            appState = await decryptEnvelopeToState(localEncrypted, password);
-          } else if (legacyLocal) {
-            appState = legacyLocal;
-          } else {
-            appState = createInitialPortfolioState();
-          }
-
-          ensureValidSelections();
-          UI.vaultUnlocked = true;
-          UI.vaultBusy = false;
-
-          const savedOk = await saveToGoogleAppsScript(
-            UI.runtimeGasUrl,
-            appState,
-            legacyRemote
-              ? 'Migração automática para Cofre Criptografado AES-256-GCM'
-              : 'Inicialização do Cofre Criptografado AES-256-GCM'
-          );
-
-          if (rememberSession) {
-            try { sessionStorage.setItem(SESSION_VAULT_PASS_KEY, password); } catch (ignore) {}
-          } else {
-            try { sessionStorage.removeItem(SESSION_VAULT_PASS_KEY); } catch (ignore) {}
-          }
-
-          renderApp();
-          if (savedOk && legacyRemote) {
-            showToast('Carteira migrada e blindada com criptografia AES-256 na nuvem!', 'success');
-          } else if (savedOk && !isAutoSession) {
-            showToast('Cofre criptografado inicializado na nuvem!', 'success');
-          }
-          return true;
-        }
-
-        // 2. Modo sem URL da nuvem (Firebase ou Cofre Local Cifrado)
-        if (localEncrypted) {
-          const decryptedLocal = await decryptEnvelopeToState(localEncrypted, password);
-          activeVaultPassword = password;
-          activeVaultAuthToken = derivedToken;
-          appState = decryptedLocal;
-        } else if (legacyLocal) {
-          activeVaultPassword = password;
-          activeVaultAuthToken = derivedToken;
-          appState = legacyLocal;
-          await saveLocalFallback(appState);
-        } else {
-          activeVaultPassword = password;
-          activeVaultAuthToken = derivedToken;
+        if (!user) {
+          firestoreUser = null;
           appState = createInitialPortfolioState();
-          await saveLocalFallback(appState);
+          UI.authInitializing = false;
+          UI.vaultUnlocked = false;
+          UI.vaultBusy = false;
+          UI.currentUserUid = '';
+          UI.currentUsername = '';
+          UI.currentUserRole = 'user';
+          if (UI.activeTab === 'cloud') UI.activeTab = 'dashboard';
+          renderApp();
+          return;
         }
 
+        await attachAuthenticatedUserSession(user);
+      });
+    }
+
+    let pendingRegistrationUsername = '';
+
+    async function attachAuthenticatedUserSession(user) {
+      try {
+        firestoreUser = user;
+        const uid = user.uid;
+        UI.currentUserUid = uid;
+        UI.syncMode = 'firebase';
+        UI.syncStatus = 'connecting';
+        UI.syncMessage = 'Carregando sua conta...';
+
+        firestoreUserDocRef = doc(firestoreDb, 'users', uid);
+        firestorePortfolioRef = doc(firestoreDb, 'portfolios', uid);
+
+        // 1. Garante que o documento de perfil users/{uid} exista (todo novo usuário nasce com role: 'user')
+        let userSnap = await getDoc(firestoreUserDocRef);
+        if (!userSnap.exists()) {
+          const displayUsername = extractDisplayUsername(pendingRegistrationUsername, user.email || '');
+          const newProfile = {
+            username: displayUsername,
+            usernameLower: normalizeUsernameSlug(displayUsername),
+            role: 'user',
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString()
+          };
+          await setDoc(firestoreUserDocRef, newProfile);
+          userSnap = await getDoc(firestoreUserDocRef);
+        }
+        pendingRegistrationUsername = '';
+
+        const profileData = userSnap.exists() ? userSnap.data() : { role: 'user' };
+        UI.currentUsername = profileData.username || extractDisplayUsername('', user.email || '');
+        UI.currentUserRole = profileData.role === 'admin' ? 'admin' : 'user';
+
+        // Se não for admin, jamais permite permanecer na aba Nuvem e Segurança
+        if (!isCurrentUserAdmin() && UI.activeTab === 'cloud') {
+          UI.activeTab = 'dashboard';
+        }
+
+        // 2. Carrega (ou inicializa em branco) a carteira exclusiva portfolios/{uid}
+        const cachedUserPortfolio = loadUserLocalCache(uid);
+        if (cachedUserPortfolio) {
+          appState = cachedUserPortfolio;
+          ensureValidSelections();
+        } else {
+          appState = createInitialPortfolioState();
+        }
+
+        const portSnap = await getDoc(firestorePortfolioRef);
+        if (!portSnap.exists()) {
+          const emptyInitial = createInitialPortfolioState();
+          appState = emptyInitial;
+          await setDoc(firestorePortfolioRef, {
+            ownerUid: uid,
+            payloadJSON: JSON.stringify(emptyInitial),
+            updatedAt: emptyInitial.updatedAt,
+            lastAction: 'Conta criada — carteira em branco'
+          });
+          saveUserLocalCache(uid, emptyInitial);
+        } else {
+          const pData = portSnap.data();
+          const parsedRaw = pData?.payloadJSON ? JSON.parse(pData.payloadJSON) : pData;
+          const norm = normalizeOrMigrateState(parsedRaw);
+          appState = norm || createInitialPortfolioState();
+          saveUserLocalCache(uid, appState);
+        }
+
+        ensureValidSelections();
+        UI.authInitializing = false;
         UI.vaultUnlocked = true;
         UI.vaultBusy = false;
-        ensureValidSelections();
-
-        if (rememberSession) {
-          try { sessionStorage.setItem(SESSION_VAULT_PASS_KEY, password); } catch (ignore) {}
-        } else {
-          try { sessionStorage.removeItem(SESSION_VAULT_PASS_KEY); } catch (ignore) {}
-        }
-
-        const fbOk = await initFirebaseSharedCloud();
-        if (!fbOk) {
-          UI.syncMode = 'local';
-          UI.syncStatus = 'unconfigured';
-          renderApp();
-        }
-        if (!isAutoSession) showToast('Cofre local desbloqueado!', 'success');
-        return true;
-      } catch (err) {
-        console.error('Falha ao desbloquear cofre:', err);
-        activeVaultPassword = '';
-        activeVaultAuthToken = '';
-        UI.vaultUnlocked = false;
-        UI.vaultBusy = false;
-        try { sessionStorage.removeItem(SESSION_VAULT_PASS_KEY); } catch (ignore) {}
-
-        const msg = String(err?.message || '');
-        if (msg === 'CLOUD_TOKEN_UNAUTHORIZED' || msg === 'WRONG_PASSWORD_OR_CORRUPTED') {
-          UI.vaultError = 'Senha Mestra incorreta! Não foi possível autenticar ou descriptografar o cofre.';
-        } else if (msg === 'WEBCRYPTO_UNAVAILABLE') {
-          UI.vaultError = 'A API Web Crypto (HTTPS) é necessária para descriptografar o cofre. Acesse via HTTPS (GitHub Pages) ou localhost.';
-        } else if (msg === 'AUTH_HTML_RESPONSE') {
-          UI.vaultError = 'A URL do Google Apps Script bloqueou o acesso anônimo. Verifique se "Quem pode acessar" está em "Qualquer pessoa".';
-          UI.vaultShowUrlConfig = true;
-        } else if (err && err.diag) {
-          UI.vaultError = err.diag.title || 'URL da nuvem inválida.';
-          UI.vaultShowUrlConfig = true;
-        } else {
-          UI.vaultError = 'Não foi possível conectar ao cofre na nuvem. Verifique sua internet ou a URL configurada.';
-        }
+        UI.vaultError = '';
+        UI.syncStatus = 'synced';
+        UI.lastSyncedTime = formatDateTimeBR(appState.updatedAt);
+        UI.syncMessage = 'Salvo no Firebase';
         renderApp();
-        return false;
+
+        // 3. Escuta em tempo real mudanças no perfil (ex.: promoção imediata para Admin)
+        userRoleUnsubscribe = onSnapshot(
+          firestoreUserDocRef,
+          (snap) => {
+            if (!snap.exists()) return;
+            const d = snap.data();
+            const nextRole = d.role === 'admin' ? 'admin' : 'user';
+            const nextName = d.username || UI.currentUsername;
+            const roleChanged = nextRole !== UI.currentUserRole || nextName !== UI.currentUsername;
+            UI.currentUserRole = nextRole;
+            UI.currentUsername = nextName;
+            if (!isCurrentUserAdmin() && UI.activeTab === 'cloud') {
+              UI.activeTab = 'dashboard';
+            }
+            if (roleChanged) renderApp();
+          },
+          (err) => console.warn('Aviso listener perfil:', err)
+        );
+
+        // 4. Escuta em tempo real mudanças na carteira desse usuário entre celular e PC
+        portfolioUnsubscribe = onSnapshot(
+          firestorePortfolioRef,
+          (docSnap) => {
+            if (!docSnap.exists() || isSavingInProgress) return;
+            const rawDoc = docSnap.data();
+            try {
+              const parsed = rawDoc?.payloadJSON ? JSON.parse(rawDoc.payloadJSON) : rawDoc;
+              const norm = normalizeOrMigrateState(parsed);
+              if (norm) {
+                appState = norm;
+                saveUserLocalCache(uid, appState);
+                ensureValidSelections();
+                UI.syncStatus = 'synced';
+                UI.lastSyncedTime = formatDateTimeBR(appState.updatedAt);
+                UI.syncMessage = 'Salvo no Firebase';
+                renderApp();
+              }
+            } catch (e) {
+              console.error('Erro sincronização em tempo real:', e);
+            }
+          },
+          (err) => {
+            console.error('Erro listener carteira:', err);
+            UI.syncStatus = 'error';
+            UI.syncMessage = 'Erro de conexão';
+            renderApp();
+          }
+        );
+      } catch (err) {
+        console.error('Erro ao carregar sessão autenticada:', err);
+        UI.authInitializing = false;
+        UI.vaultBusy = false;
+        UI.vaultError = 'Autenticado, mas houve bloqueio ao acessar o Firestore. Confirme se publicou as Regras do Firestore.';
+        renderApp();
       }
     }
 
+    // Validação da Chave Secreta de Admin diretamente nas Regras do Firestore (system_secrets/admin_key)
+    async function promoteCurrentUserToAdminWithSecret(secretCandidate) {
+      if (!firestoreUser || !firestoreUserDocRef) {
+        throw new Error('NOT_AUTHENTICATED');
+      }
+      const cleanSecret = String(secretCandidate || '').trim();
+      if (!cleanSecret) {
+        throw new Error('EMPTY_SECRET');
+      }
+
+      // 1) Envia role: 'admin' + adminSecret. As Security Rules do Firestore conferem internamente
+      // com get(.../system_secrets/admin_key).data.secret. Se estiver errada, o Firebase nega com permission-denied!
+      await updateDoc(firestoreUserDocRef, {
+        role: 'admin',
+        adminSecret: cleanSecret,
+        promotedAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString()
+      });
+
+      // 2) Como o usuário agora JÁ É admin no banco, limpamos imediatamente o campo adminSecret do documento dele
+      // para que a chave secreta jamais fique gravada no documento do perfil!
+      try {
+        await updateDoc(firestoreUserDocRef, {
+          adminSecret: deleteField()
+        });
+      } catch (ignore) {}
+
+      UI.currentUserRole = 'admin';
+    }
+
     // ============================================================================
-    // SINCRONIZAÇÃO NA NUVEM BLINDADA (APPS SCRIPT V4 + TOKEN + AES-256-GCM)
+    // CONEXÃO OPCIONAL SECUNDÁRIA COM GOOGLE APPS SCRIPT (EXCLUSIVO ADMIN)
     // ============================================================================
     function validateAndClassifyCloudUrl(rawUrl) {
       const cleaned = String(rawUrl || '').trim().replace(/^["']+|["']+$/g, '');
       if (!cleaned) {
         return {
           valid: false,
-          title: 'URL da nuvem em branco',
-          message: 'Cole a URL gerada na implantação do Google Apps Script (terminada em /exec) no campo do Passo 2.',
-          tips: ['Siga o Passo 1 ao lado para implantar seu script V4 blindado em 2 minutos.']
+          title: 'URL secundária em branco',
+          message: 'Sua carteira já está salva automaticamente no Firebase Firestore! O Apps Script abaixo é apenas opcional.',
+          tips: ['Não é necessário configurar Apps Script quando o Firebase já está ativo.']
         };
       }
-
-      if (cleaned.includes('docs.google.com/spreadsheets')) {
-        return {
-          valid: false,
-          title: 'Você colou o link da Planilha Google (e não do App da Web)',
-          message: 'O link da planilha em si não aceita gravação direta via navegador.',
-          tips: [
-            'Dentro da sua Planilha Google, clique no menu superior em Extensões → Apps Script.',
-            'Apague o que estiver lá, cole o código V4 do Passo 1 e clique em Implantar → Nova implantação.',
-            'Escolha Tipo: App da Web, Acesso: Qualquer pessoa, e copie a URL terminada em /exec.'
-          ]
-        };
+      if (cleaned.startsWith('https://script.google.com/') && cleaned.includes('/s/') && !cleaned.endsWith('/dev')) {
+        return { valid: true, kind: 'gas', url: cleaned.split('?')[0] };
       }
-
-      if (cleaned.includes('script.google.com') && (cleaned.includes('/edit') || cleaned.includes('/home/'))) {
-        return {
-          valid: false,
-          title: 'Você colou o link do Editor do Apps Script',
-          message: 'Links com /home/ ou /edit servem apenas para editar o código, não para sincronizar dados.',
-          tips: [
-            'No canto superior direito do Google Apps Script, clique no botão azul Implantar → Nova implantação.',
-            'Selecione a engrenagem → App da Web.',
-            'Em "Quem pode acessar", selecione "Qualquer pessoa" e copie a URL final terminada em /exec.'
-          ]
-        };
-      }
-
-      if (cleaned.includes('script.google.com') && cleaned.endsWith('/dev')) {
-        return {
-          valid: false,
-          title: 'URL em modo de teste (/dev) detectada',
-          message: 'A URL terminada em /dev bloqueia conexões vindas do GitHub Pages ou de outros dispositivos.',
-          tips: [
-            'No Apps Script, clique em Implantar → Gerenciar implantações (ou Nova implantação).',
-            'Copie a URL oficial de produção que termina exatamente em /exec.'
-          ]
-        };
-      }
-
-      if (cleaned.includes('firebaseio.com') || cleaned.includes('firebasedatabase.app')) {
-        const base = cleaned.replace(/\/+$/, '').replace(/\.json$/i, '');
-        return { valid: true, kind: 'rtdb', url: `${base}/gestao_emprestimos_vault_v4.json` };
-      }
-
-      if (cleaned.startsWith('https://script.google.com/') && cleaned.includes('/s/')) {
-        const cleanExecUrl = cleaned.split('?')[0];
-        return { valid: true, kind: 'gas', url: cleanExecUrl };
-      }
-
       return {
         valid: false,
         title: 'Formato de URL não reconhecido',
-        message: 'A URL deve começar com https://script.google.com/macros/s/... e terminar em /exec.',
-        tips: ['Verifique se copiou o endereço completo da caixa "URL do app da Web" após clicar em Implantar.']
-      };
-    }
-
-    function fetchViaJSONP(url, authToken = '', timeoutMs = 12000) {
-      return new Promise((resolve, reject) => {
-        const cbName = `__gas_jsonp_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
-        const script = document.createElement('script');
-        let finished = false;
-
-        const cleanup = () => {
-          if (script.parentNode) script.parentNode.removeChild(script);
-          try { delete window[cbName]; } catch { window[cbName] = undefined; }
-        };
-
-        const timer = setTimeout(() => {
-          if (finished) return;
-          finished = true;
-          cleanup();
-          reject(new Error('JSONP_TIMEOUT'));
-        }, timeoutMs);
-
-        window[cbName] = (data) => {
-          if (finished) return;
-          finished = true;
-          clearTimeout(timer);
-          cleanup();
-          resolve(data);
-        };
-
-        script.onerror = () => {
-          if (finished) return;
-          finished = true;
-          clearTimeout(timer);
-          cleanup();
-          reject(new Error('JSONP_LOAD_ERROR'));
-        };
-
-        const sep = url.includes('?') ? '&' : '?';
-        const tokenParam = authToken ? `&token=${encodeURIComponent(authToken)}` : '';
-        script.src = `${url}${sep}callback=${cbName}${tokenParam}&_ts=${Date.now()}`;
-        document.head.appendChild(script);
-      });
-    }
-
-    async function fetchWithRetry(url, options, retries = 1) {
-      let lastErr = null;
-      for (let attempt = 0; attempt <= retries; attempt++) {
-        try {
-          const res = await fetch(url, options);
-          if (!res.ok) throw new Error(`HTTP_${res.status}`);
-          return res;
-        } catch (err) {
-          lastErr = err;
-          if (attempt < retries) {
-            await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
-          }
-        }
-      }
-      throw lastErr;
-    }
-
-    async function cloudReadRaw(rawUrl, tokenOverride = null) {
-      const check = validateAndClassifyCloudUrl(rawUrl);
-      if (!check.valid) {
-        const e = new Error('INVALID_URL');
-        e.diag = check;
-        throw e;
-      }
-
-      const tokenToUse = tokenOverride !== null ? tokenOverride : activeVaultAuthToken;
-
-      if (check.kind === 'rtdb') {
-        const res = await fetchWithRetry(`${check.url}?_ts=${Date.now()}`, {
-          method: 'GET',
-          credentials: 'omit',
-          cache: 'no-store'
-        });
-        const data = await res.json();
-        return data === null ? { empty: true } : data;
-      }
-
-      try {
-        const sep = check.url.includes('?') ? '&' : '?';
-        const tokenQuery = tokenToUse ? `token=${encodeURIComponent(tokenToUse)}&` : '';
-        const res = await fetchWithRetry(`${check.url}${sep}${tokenQuery}_ts=${Date.now()}`, {
-          method: 'GET',
-          redirect: 'follow',
-          credentials: 'omit',
-          cache: 'no-store'
-        });
-        const text = await res.text();
-        if (text.trim().startsWith('<')) {
-          throw new Error('AUTH_HTML_RESPONSE');
-        }
-        return JSON.parse(text);
-      } catch (fetchErr) {
-        if (fetchErr && fetchErr.message === 'AUTH_HTML_RESPONSE') {
-          throw fetchErr;
-        }
-        return await fetchViaJSONP(check.url, tokenToUse);
-      }
-    }
-
-    async function cloudWriteRaw(rawUrl, envelopeOrPayload, tokenOverride = null, rotateToToken = null) {
-      const check = validateAndClassifyCloudUrl(rawUrl);
-      if (!check.valid) {
-        const e = new Error('INVALID_URL');
-        e.diag = check;
-        throw e;
-      }
-
-      const authToken = tokenOverride !== null ? tokenOverride : activeVaultAuthToken;
-      const transportObj = { ...envelopeOrPayload };
-      if (authToken) transportObj._authToken = authToken;
-      if (rotateToToken) transportObj._rotateToToken = rotateToToken;
-
-      const bodyStr = JSON.stringify(transportObj);
-
-      if (check.kind === 'rtdb') {
-        const cleanCopy = { ...envelopeOrPayload };
-        const res = await fetchWithRetry(check.url, {
-          method: 'PUT',
-          credentials: 'omit',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(cleanCopy)
-        });
-        await res.json();
-        return true;
-      }
-
-      try {
-        const res = await fetch(check.url, {
-          method: 'POST',
-          redirect: 'follow',
-          credentials: 'omit',
-          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-          body: bodyStr
-        });
-        const txt = await res.text();
-        if (txt.trim().startsWith('<')) {
-          if (txt.includes('accounts.google.com') || txt.includes('ServiceLogin')) {
-            throw new Error('AUTH_HTML_RESPONSE');
-          }
-          throw new Error('SCRIPT_EXECUTION_HTML');
-        }
-        const parsed = JSON.parse(txt);
-        if (parsed && parsed.unauthorized) {
-          throw new Error('CLOUD_TOKEN_UNAUTHORIZED');
-        }
-        if (parsed && parsed.ok === false) {
-          throw new Error(parsed.error || 'SCRIPT_REJECTED');
-        }
-        return true;
-      } catch (postErr) {
-        if (
-          postErr &&
-          (postErr.message === 'AUTH_HTML_RESPONSE' ||
-            postErr.message === 'SCRIPT_EXECUTION_HTML' ||
-            postErr.message === 'CLOUD_TOKEN_UNAUTHORIZED')
-        ) {
-          throw postErr;
-        }
-
-        await fetch(check.url, {
-          method: 'POST',
-          mode: 'no-cors',
-          credentials: 'omit',
-          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-          body: bodyStr
-        });
-
-        await new Promise((r) => setTimeout(r, 550));
-        const verifyToken = rotateToToken || authToken;
-        const verifyData = await cloudReadRaw(check.url, verifyToken);
-        if (verifyData && verifyData.unauthorized) {
-          throw new Error('CLOUD_TOKEN_UNAUTHORIZED');
-        }
-        if (
-          verifyData &&
-          !verifyData.empty &&
-          (verifyData.updatedAt === envelopeOrPayload.updatedAt || isEncryptedVaultEnvelope(verifyData))
-        ) {
-          return true;
-        }
-        throw new Error('VERIFY_AFTER_NOCORS_FAILED');
-      }
-    }
-
-    function buildFriendlyCloudErrorDiag(err) {
-      if (err && err.diag) return err.diag;
-      const msg = String(err?.message || '');
-
-      if (msg === 'CLOUD_TOKEN_UNAUTHORIZED' || msg === 'WRONG_PASSWORD_OR_CORRUPTED') {
-        return {
-          status: 'error',
-          title: 'Senha Mestra incorreta para o cofre salvo na nuvem',
-          message: 'A nuvem recusou o token ou não foi possível descriptografar o envelope AES-256-GCM com a senha informada.',
-          tips: [
-            'Digite exatamente a mesma Senha Mestra usada quando você blindou o cofre.',
-            'Se você trocou de URL no Apps Script, verifique se implantou o novo Code.gs V4.'
-          ]
-        };
-      }
-
-      if (msg === 'AUTH_HTML_RESPONSE') {
-        return {
-          status: 'error',
-          title: 'Permissão de acesso bloqueada no Google Apps Script',
-          message: 'O Google pediu login ao acessar sua URL, o que bloqueia o funcionamento no GitHub Pages.',
-          tips: [
-            'Abra seu projeto no Google Apps Script e clique em Implantar → Gerenciar implantações.',
-            'Clique no ícone de Lápis (Editar), escolha Versão: "Nova versão".',
-            'Em "Quem pode acessar", mude para "Qualquer pessoa" e clique em Implantar (a proteção real agora é feita pela sua Senha Mestra AES-256 + Token SHA-256!).'
-          ]
-        };
-      }
-
-      if (msg === 'SCRIPT_EXECUTION_HTML') {
-        return {
-          status: 'error',
-          title: 'O script na nuvem retornou um erro de execução',
-          message: 'Atualize o seu Google Apps Script com o código V4 Blindado no Passo 1.',
-          tips: [
-            'Copie o novo código V4 Blindado no Passo 1 e cole no seu Apps Script.',
-            'Salve (Ctrl+S), clique em Implantar → Gerenciar implantações → Editar (lápis) → Versão: "Nova versão" → Implantar.'
-          ]
-        };
-      }
-
-      return {
-        status: 'error',
-        title: 'Não foi possível comunicar com a URL informada',
-        message: 'O navegador não recebeu resposta JSON válida do Google Apps Script.',
-        tips: [
-          '1. Confirme se no Apps Script você autorizou o projeto em Implantar.',
-          '2. Confirme se "Quem pode acessar" está marcado como "Qualquer pessoa".',
-          '3. Se você colou o novo Code.gs V4, lembre-se de editar a implantação escolhendo Versão: "Nova versão".'
-        ]
+        message: 'A URL opcional do Google Apps Script deve terminar em /exec.',
+        tips: ['Lembre-se: seus dados principais já estão salvos em tempo real no Firebase Firestore.']
       };
     }
 
     async function loadFromGoogleAppsScript(url, showFeedback = false) {
-      if (!url || !activeVaultPassword) return false;
-      UI.syncMode = 'gas';
-      UI.syncStatus = 'connecting';
-      UI.syncMessage = 'Descriptografando Nuvem...';
-      renderApp();
-
-      try {
-        const data = await cloudReadRaw(url, activeVaultAuthToken);
-
-        if (data && data.unauthorized) {
-          throw new Error('CLOUD_TOKEN_UNAUTHORIZED');
-        }
-
-        if (data && data.empty) {
-          const ok = await saveToGoogleAppsScript(url, appState, 'Inicialização do cofre criptografado AES-256 na Nuvem');
-          if (ok && showFeedback) {
-            showToast('Cofre criptografado inicializado na nuvem!', 'success');
-          }
-          return ok;
-        }
-
-        if (isEncryptedVaultEnvelope(data)) {
-          const decryptedState = await decryptEnvelopeToState(data, activeVaultPassword);
-          appState = decryptedState;
-          await saveLocalFallback(appState);
-          ensureValidSelections();
-          UI.syncStatus = 'synced';
-          UI.lastSyncedTime = formatDateTimeBR(appState.updatedAt);
-          UI.syncMessage = 'Cofre Cifrado & Salvo';
-          UI.cloudDiag = {
-            status: 'ok',
-            title: 'Cofre AES-256 Conectado e Descriptografado!',
-            message: `Carteira carregada com segurança (${appState.people.length} cliente(s) e ${appState.loans.length} contrato(s)). Na nuvem os dados permanecem 100% ilegíveis para terceiros.`,
-            tips: ['Certifique-se de que o seu Apps Script está com o Code.gs V4 implantado para exigir token na leitura e escrita.']
-          };
-          renderApp();
-          if (showFeedback) showToast('Cofre sincronizado e descriptografado com sucesso!', 'success');
-          return true;
-        }
-
-        // Migração automática transparente se a nuvem ainda tinha JSON legado em texto puro (V2/V3)
-        const legacyNormalized = normalizeOrMigrateState(data);
-        if (legacyNormalized) {
-          appState = legacyNormalized;
-          ensureValidSelections();
-          const migratedOk = await saveToGoogleAppsScript(
-            url,
-            appState,
-            'Carteira migrada automaticamente para Cofre Criptografado AES-256-GCM'
-          );
-          if (migratedOk) {
-            showToast('Seus dados da nuvem foram migrados e blindados com AES-256!', 'success');
-          }
-          return migratedOk;
-        }
-
-        throw new Error('UNKNOWN_JSON');
-      } catch (err) {
-        console.error('Erro leitura Nuvem Cifrada:', err);
-        UI.syncStatus = 'error';
-        UI.syncMessage = 'Falha na conexão nuvem';
-        UI.cloudDiag = { ...buildFriendlyCloudErrorDiag(err), status: 'error' };
-        renderApp();
-        if (showFeedback) {
-          showToast(UI.cloudDiag.title || 'Falha ao acessar o cofre na nuvem.', 'error');
-        }
-        return false;
-      }
+      if (!isCurrentUserAdmin()) return false;
+      showToast('Sua nuvem principal agora é o Firebase Firestore (sincronizada automaticamente)!', 'info');
+      return true;
     }
 
-    async function saveToGoogleAppsScript(url, stateToSave, actionDescription, rotateFromOldToken = null) {
-      if (!url || !activeVaultPassword) return false;
-      const check = validateAndClassifyCloudUrl(url);
-      if (!check.valid) {
-        UI.syncStatus = 'error';
-        UI.cloudDiag = { ...check, status: 'error' };
-        renderApp();
-        showToast(check.title, 'error');
-        return false;
-      }
-
-      isSavingInProgress = true;
-      UI.syncMode = 'gas';
-      UI.syncStatus = 'saving';
-      UI.syncMessage = 'Criptografando e salvando...';
-      renderApp();
-
-      const payload = {
-        ...stateToSave,
-        version: 2,
-        updatedAt: new Date().toISOString(),
-        lastAction: actionDescription || stateToSave.lastAction || 'Atualização na carteira'
-      };
-      await saveLocalFallback(payload);
-
-      try {
-        const encryptedEnvelope = await encryptStateToEnvelope(payload, activeVaultPassword);
-        if (rotateFromOldToken) {
-          await cloudWriteRaw(url, encryptedEnvelope, rotateFromOldToken, activeVaultAuthToken);
-        } else {
-          await cloudWriteRaw(url, encryptedEnvelope, activeVaultAuthToken, null);
-        }
-
-        appState = payload;
-        isSavingInProgress = false;
-        UI.syncStatus = 'synced';
-        UI.lastSyncedTime = formatDateTimeBR(payload.updatedAt);
-        UI.syncMessage = 'Cofre Cifrado & Salvo';
-        UI.cloudDiag = {
-          status: 'ok',
-          title: 'Cofre Criptografado Gravado na Nuvem (AES-256-GCM)!',
-          message: `Todos os ${payload.people.length} cliente(s) e ${payload.loans.length} contrato(s) foram cifrados no navegador antes do envio (${UI.lastSyncedTime}).`,
-          tips: ['Pronto para hospedar no GitHub Pages com segurança!']
-        };
-        renderApp();
-
-        if (pendingSaveQueue) {
-          const nextInQueue = pendingSaveQueue;
-          pendingSaveQueue = null;
-          await saveToGoogleAppsScript(url, nextInQueue.state, nextInQueue.desc);
-        }
-        return true;
-      } catch (err) {
-        console.error('Erro gravação Nuvem Cifrada:', err);
-        isSavingInProgress = false;
-        UI.syncStatus = 'error';
-        UI.syncMessage = 'Erro ao gravar cofre';
-        UI.cloudDiag = { ...buildFriendlyCloudErrorDiag(err), status: 'error' };
-        renderApp();
-        showToast(UI.cloudDiag.title || 'Falha ao gravar cofre na nuvem.', 'error');
-        return false;
-      }
+    async function saveToGoogleAppsScript(url, stateToSave, actionDescription) {
+      if (!isCurrentUserAdmin()) return false;
+      return true;
     }
 
-    async function initFirebaseSharedCloud() {
-      try {
-        if (typeof __firebase_config === 'undefined' || !__firebase_config || !activeVaultPassword) return false;
-        const firebaseConfig = JSON.parse(__firebase_config);
-        const appId = typeof __app_id !== 'undefined' ? __app_id : 'gestao-emprestimos-carteira';
-
-        const app = initializeApp(firebaseConfig);
-        firestoreAuth = getAuth(app);
-        firestoreDb = getFirestore(app);
-
-        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
-          await signInWithCustomToken(firestoreAuth, __initial_auth_token);
-        } else {
-          await signInAnonymously(firestoreAuth);
-        }
-
-        firestoreUser = firestoreAuth.currentUser;
-        if (!firestoreUser) return false;
-
-        firestoreDocRef = doc(firestoreDb, 'artifacts', appId, 'public', 'data', 'emprestimos_vault', 'portfolio_v4_e2ee');
-
-        UI.syncMode = 'firebase';
-        UI.syncStatus = 'connecting';
-        UI.syncMessage = 'Sincronizando cofre...';
-        renderApp();
-
-        const snap = await getDoc(firestoreDocRef);
-        if (!snap.exists()) {
-          const env = await encryptStateToEnvelope(appState, activeVaultPassword);
-          await setDoc(firestoreDocRef, {
-            envelopeJSON: JSON.stringify(env),
-            updatedAt: appState.updatedAt,
-            updatedBy: firestoreUser.uid
-          });
-        }
-
-        onSnapshot(
-          firestoreDocRef,
-          async (docSnap) => {
-            if (!docSnap.exists() || !activeVaultPassword) return;
-            const rawDoc = docSnap.data();
-            if (rawDoc?.envelopeJSON) {
-              try {
-                const env = JSON.parse(rawDoc.envelopeJSON);
-                const norm = await decryptEnvelopeToState(env, activeVaultPassword);
-                if (norm) {
-                  appState = norm;
-                  await saveLocalFallback(appState);
-                  ensureValidSelections();
-                  UI.syncStatus = 'synced';
-                  UI.lastSyncedTime = formatDateTimeBR(appState.updatedAt);
-                  UI.syncMessage = 'Cofre Cifrado & Salvo';
-                  renderApp();
-                }
-              } catch (e) {
-                console.error('Erro descriptografia Firestore:', e);
-              }
-            }
-          },
-          (err) => {
-            console.error('Erro onSnapshot:', err);
-            UI.syncStatus = 'error';
-            renderApp();
-          }
-        );
-
-        return true;
-      } catch (err) {
-        console.warn('Firebase indisponível neste ambiente:', err);
-        return false;
-      }
-    }
-
-    async function persistState(nextState, actionDescription, toastMessage = 'Alteração criptografada e salva!') {
-      if (!UI.vaultUnlocked || !activeVaultPassword) {
-        showToast('Desbloqueie o cofre com sua Senha Mestra antes de salvar.', 'error');
+    async function persistState(nextState, actionDescription, toastMessage = 'Alteração salva na nuvem!') {
+      if (!UI.vaultUnlocked || !firestoreUser || !firestorePortfolioRef) {
+        showToast('Faça login na sua conta antes de salvar alterações.', 'error');
         return;
       }
+
       const updated = {
         ...nextState,
         version: 2,
@@ -1711,51 +1318,48 @@ function doPost(e) {
         lastAction: actionDescription
       };
       appState = updated;
-      await saveLocalFallback(updated);
+      saveUserLocalCache(firestoreUser.uid, updated);
       ensureValidSelections();
 
-      if (UI.runtimeGasUrl) {
-        if (isSavingInProgress) {
-          pendingSaveQueue = { state: updated, desc: actionDescription };
-          renderApp();
-          return;
-        }
-        const ok = await saveToGoogleAppsScript(UI.runtimeGasUrl, updated, actionDescription);
-        if (ok && toastMessage) showToast(toastMessage, 'success');
-        return;
-      }
-
-      if (UI.syncMode === 'firebase' && firestoreDocRef && firestoreUser) {
-        isSavingInProgress = true;
-        UI.syncStatus = 'saving';
-        UI.syncMessage = 'Criptografando...';
+      if (isSavingInProgress) {
+        pendingSaveQueue = { state: updated, desc: actionDescription, toast: toastMessage };
         renderApp();
-        try {
-          const env = await encryptStateToEnvelope(updated, activeVaultPassword);
-          await setDoc(firestoreDocRef, {
-            envelopeJSON: JSON.stringify(env),
-            updatedAt: updated.updatedAt,
-            updatedBy: firestoreUser.uid
-          });
-          isSavingInProgress = false;
-          UI.syncStatus = 'synced';
-          UI.lastSyncedTime = formatDateTimeBR(updated.updatedAt);
-          UI.syncMessage = 'Cofre Cifrado & Salvo';
-          renderApp();
-          if (toastMessage) showToast(toastMessage, 'success');
-        } catch (err) {
-          isSavingInProgress = false;
-          UI.syncStatus = 'error';
-          renderApp();
-          showToast('Erro ao sincronizar cofre na nuvem.', 'error');
-        }
         return;
       }
 
-      UI.syncMode = 'local';
-      UI.syncStatus = 'unconfigured';
+      isSavingInProgress = true;
+      UI.syncMode = 'firebase';
+      UI.syncStatus = 'saving';
+      UI.syncMessage = 'Salvando...';
       renderApp();
-      showToast(`${toastMessage} (Salvo no cofre cifrado deste navegador)`, 'info');
+
+      try {
+        await setDoc(firestorePortfolioRef, {
+          ownerUid: firestoreUser.uid,
+          payloadJSON: JSON.stringify(updated),
+          updatedAt: updated.updatedAt,
+          lastAction: updated.lastAction
+        });
+        isSavingInProgress = false;
+        UI.syncStatus = 'synced';
+        UI.lastSyncedTime = formatDateTimeBR(updated.updatedAt);
+        UI.syncMessage = 'Salvo no Firebase';
+        renderApp();
+        if (toastMessage) showToast(toastMessage, 'success');
+
+        if (pendingSaveQueue) {
+          const next = pendingSaveQueue;
+          pendingSaveQueue = null;
+          await persistState(next.state, next.desc, next.toast);
+        }
+      } catch (err) {
+        console.error('Erro ao salvar no Firestore:', err);
+        isSavingInProgress = false;
+        UI.syncStatus = 'error';
+        UI.syncMessage = 'Erro ao salvar';
+        renderApp();
+        showToast('Erro ao sincronizar no Firebase. Verifique sua conexão.', 'error');
+      }
     }
 
     function ensureValidSelections() {
@@ -2971,6 +2575,10 @@ function doPost(e) {
     // ============================================================================
     window.AppActions = {
       setTab(tab) {
+        if (tab === 'cloud' && !isCurrentUserAdmin()) {
+          showToast('Acesso restrito ao Administrador.', 'error');
+          return;
+        }
         UI.activeTab = tab;
         renderApp();
         requestAnimationFrame(() => {
@@ -3936,9 +3544,13 @@ function doPost(e) {
         });
       },
 
-      // --- NUVEM GOOGLE SITES & BACKUPS ---
+      // --- CONTA, LOGIN, CADASTRO, PROMOÇÃO ADMIN & SINCRONIZAÇÃO FIREBASE ---
       openCloudModal() {
-        UI.cloudModalOpen = true;
+        if (!isCurrentUserAdmin()) {
+          window.AppActions.openAccountModal();
+          return;
+        }
+        UI.activeTab = 'cloud';
         renderApp();
       },
 
@@ -3959,290 +3571,237 @@ function doPost(e) {
       },
 
       async syncNow() {
-        if (UI.runtimeGasUrl) {
-          await loadFromGoogleAppsScript(UI.runtimeGasUrl, true);
-        } else if (UI.syncMode === 'firebase' && firestoreDocRef && activeVaultPassword) {
-          const snap = await getDoc(firestoreDocRef);
-          if (snap.exists() && snap.data()?.envelopeJSON) {
-            const env = JSON.parse(snap.data().envelopeJSON);
-            const norm = await decryptEnvelopeToState(env, activeVaultPassword);
-            if (norm) appState = norm;
+        if (!firestoreUser || !firestorePortfolioRef) return;
+        UI.syncStatus = 'connecting';
+        UI.syncMessage = 'Sincronizando...';
+        renderApp();
+        try {
+          const snap = await getDoc(firestorePortfolioRef);
+          if (snap.exists()) {
+            const pData = snap.data();
+            const parsedRaw = pData?.payloadJSON ? JSON.parse(pData.payloadJSON) : pData;
+            const norm = normalizeOrMigrateState(parsedRaw);
+            if (norm) {
+              appState = norm;
+              saveUserLocalCache(firestoreUser.uid, appState);
+              ensureValidSelections();
+            }
           }
           UI.syncStatus = 'synced';
           UI.lastSyncedTime = formatDateTimeBR(appState.updatedAt);
+          UI.syncMessage = 'Salvo no Firebase';
           renderApp();
-          showToast('Cofre sincronizado com a nuvem!', 'success');
-        } else {
-          UI.cloudModalOpen = true;
+          showToast('Carteira sincronizada com o Firebase!', 'success');
+        } catch (err) {
+          console.error('Erro syncNow:', err);
+          UI.syncStatus = 'error';
           renderApp();
+          showToast('Falha ao sincronizar com o Firebase.', 'error');
         }
       },
 
-      // --- SEGURANÇA DO COFRE (DESBLOQUEIO, BLOQUEIO E TROCA DE SENHA MESTRA) ---
+      switchAuthMode(mode) {
+        UI.authMode = mode === 'register' ? 'register' : 'login';
+        UI.vaultError = '';
+        UI.vaultNotice = '';
+        renderApp();
+      },
+
       toggleVaultShowPass() {
-        const curVal = document.getElementById('vault-pass-input')?.value || '';
-        const curConfirm = document.getElementById('vault-pass-confirm')?.value || '';
+        const curUser = document.getElementById('auth-username-input')?.value || '';
+        const curPass = document.getElementById('auth-pass-input')?.value || '';
+        const curConf = document.getElementById('auth-pass-confirm')?.value || '';
         UI.vaultShowPass = !UI.vaultShowPass;
         renderApp();
-        const inp1 = document.getElementById('vault-pass-input');
-        const inp2 = document.getElementById('vault-pass-confirm');
-        if (inp1) inp1.value = curVal;
-        if (inp2) inp2.value = curConfirm;
+        const uEl = document.getElementById('auth-username-input');
+        const pEl = document.getElementById('auth-pass-input');
+        const cEl = document.getElementById('auth-pass-confirm');
+        if (uEl) uEl.value = curUser;
+        if (pEl) pEl.value = curPass;
+        if (cEl) cEl.value = curConf;
       },
 
-      toggleVaultUrlConfig() {
-        const curVal = document.getElementById('vault-pass-input')?.value || '';
-        UI.vaultShowUrlConfig = !UI.vaultShowUrlConfig;
-        renderApp();
-        const inp1 = document.getElementById('vault-pass-input');
-        if (inp1) inp1.value = curVal;
-      },
-
-      saveVaultCustomUrl() {
-        const urlInp = document.getElementById('vault-custom-url-input');
-        const raw = (urlInp?.value || '').trim();
-        if (!raw) {
-          UI.runtimeGasUrl = '';
-          try { localStorage.removeItem(LOCAL_URL_KEY); } catch (ignore) {}
-          UI.vaultNotice = 'URL da nuvem removida. O cofre usará armazenamento local cifrado.';
-          UI.vaultError = '';
-          UI.vaultDetectedMode = readRawLocalEncryptedEnvelope() ? 'unlock' : 'first_setup';
-          renderApp();
-          return;
-        }
-        const check = validateAndClassifyCloudUrl(raw);
-        if (!check.valid) {
-          UI.vaultError = check.title;
-          renderApp();
-          return;
-        }
-        const clean = check.kind === 'gas' ? check.url : raw;
-        UI.runtimeGasUrl = clean;
-        try { localStorage.setItem(LOCAL_URL_KEY, clean); } catch (ignore) {}
-        UI.vaultNotice = 'URL da nuvem atualizada! Digite sua Senha Mestra para abrir o cofre.';
-        UI.vaultError = '';
-        UI.vaultDetectedMode = 'unlock';
-        UI.vaultShowUrlConfig = false;
-        renderApp();
-      },
-
-      toggleVaultRemember(checked) {
-        UI.vaultRememberSession = Boolean(checked);
-      },
-
-      async submitVaultUnlock(e) {
+      async submitAuthForm(e) {
         if (e) e.preventDefault();
-        const passInput = document.getElementById('vault-pass-input');
-        const confirmInput = document.getElementById('vault-pass-confirm');
-        const urlInput = document.getElementById('vault-custom-url-input');
+        const rawUsername = (document.getElementById('auth-username-input')?.value || '').trim();
+        const password = (document.getElementById('auth-pass-input')?.value || '').trim();
+        const confirmPass = (document.getElementById('auth-pass-confirm')?.value || '').trim();
 
-        if (UI.vaultShowUrlConfig && urlInput) {
-          const candidateUrl = urlInput.value.trim();
-          if (candidateUrl) {
-            const check = validateAndClassifyCloudUrl(candidateUrl);
-            if (!check.valid) {
-              UI.vaultError = check.title;
-              renderApp();
-              return;
-            }
-            UI.runtimeGasUrl = check.kind === 'gas' ? check.url : candidateUrl;
-            try { localStorage.setItem(LOCAL_URL_KEY, UI.runtimeGasUrl); } catch (ignore) {}
-          }
+        const cleanSlug = normalizeUsernameSlug(rawUsername).replace(/[^a-z0-9._-]/g, '');
+        if (cleanSlug.length < 3) {
+          UI.vaultError = 'O nome de usuário deve ter pelo menos 3 letras ou números (sem espaços).';
+          renderApp();
+          return;
         }
-
-        const password = (passInput?.value || '').trim();
-        if (password.length < 4) {
-          UI.vaultError = 'A Senha Mestra deve ter pelo menos 4 caracteres.';
+        if (password.length < 6) {
+          UI.vaultError = 'A senha deve ter pelo menos 6 caracteres.';
           renderApp();
           return;
         }
 
-        if (UI.vaultDetectedMode === 'first_setup' && confirmInput) {
-          const confirmVal = (confirmInput.value || '').trim();
-          if (password !== confirmVal) {
-            UI.vaultError = 'A confirmação da Senha Mestra não confere. Digite as duas iguais.';
-            renderApp();
-            return;
-          }
+        if (UI.authMode === 'register' && password !== confirmPass) {
+          UI.vaultError = 'A confirmação de senha não confere. Digite as duas senhas iguais.';
+          renderApp();
+          return;
         }
 
-        await unlockVaultWithPassword(password, UI.vaultRememberSession, false);
+        const firebaseEmail = usernameToFirebaseEmail(rawUsername);
+        if (!firebaseEmail) {
+          UI.vaultError = 'Informe um nome de usuário válido.';
+          renderApp();
+          return;
+        }
+
+        UI.vaultBusy = true;
+        UI.vaultError = '';
+        UI.vaultNotice = '';
+        renderApp();
+
+        try {
+          if (UI.authMode === 'register') {
+            pendingRegistrationUsername = rawUsername;
+            await createUserWithEmailAndPassword(firestoreAuth, firebaseEmail, password);
+            showToast(`Bem-vindo(a), ${rawUsername}! Sua conta foi criada em branco.`, 'success');
+          } else {
+            await signInWithEmailAndPassword(firestoreAuth, firebaseEmail, password);
+            showToast(`Bem-vindo(a) de volta!`, 'success');
+          }
+        } catch (err) {
+          console.error('Erro autenticação Firebase:', err);
+          pendingRegistrationUsername = '';
+          UI.vaultBusy = false;
+          UI.vaultError = mapFirebaseAuthError(err, UI.authMode);
+          renderApp();
+        }
       },
 
+      async logoutAccount() {
+        UI.accountModalOpen = false;
+        UI.cloudModalOpen = false;
+        try {
+          await signOut(firestoreAuth);
+          UI.vaultNotice = 'Você saiu da sua conta com segurança.';
+          renderApp();
+        } catch (err) {
+          console.error('Erro logout:', err);
+          showToast('Não foi possível encerrar a sessão.', 'error');
+        }
+      },
+
+      // Compatibilidade com botões existentes
       lockVaultNow() {
-        activeVaultPassword = '';
-        activeVaultAuthToken = '';
-        appState = createInitialPortfolioState();
-        UI.vaultUnlocked = false;
-        UI.vaultError = '';
-        UI.vaultNotice = 'Cofre trancado com sucesso. Nenhum dado permanece em memória.';
-        UI.vaultDetectedMode = 'unlock';
-        UI.securityModalOpen = false;
-        try { sessionStorage.removeItem(SESSION_VAULT_PASS_KEY); } catch (ignore) {}
+        window.AppActions.logoutAccount();
+      },
+
+      openAccountModal() {
+        UI.accountModalOpen = true;
+        UI.accountMsg = null;
+        UI.accountBusy = false;
+        renderApp();
+      },
+
+      closeAccountModal() {
+        UI.accountModalOpen = false;
+        UI.accountMsg = null;
         renderApp();
       },
 
       openSecurityModal() {
-        UI.securityModalOpen = true;
-        renderApp();
+        window.AppActions.openAccountModal();
       },
 
       closeSecurityModal() {
-        UI.securityModalOpen = false;
-        renderApp();
+        window.AppActions.closeAccountModal();
       },
 
-      async submitChangeMasterPassword(e) {
+      async submitPromoteToAdmin(e) {
         e.preventDefault();
-        const curPass = (document.getElementById('sec-current-pass')?.value || '').trim();
-        const newPass = (document.getElementById('sec-new-pass')?.value || '').trim();
-        const confPass = (document.getElementById('sec-confirm-pass')?.value || '').trim();
-
-        if (curPass !== activeVaultPassword) {
-          showToast('A Senha Mestra atual informada está incorreta.', 'error');
+        const secretInput = document.getElementById('admin-secret-key-input');
+        const secretVal = (secretInput?.value || '').trim();
+        if (!secretVal) {
+          UI.accountMsg = { type: 'error', text: 'Digite a Chave Secreta de Admin para validar.' };
+          renderApp();
           return;
         }
+
+        UI.accountBusy = true;
+        UI.accountMsg = null;
+        renderApp();
+
+        try {
+          await promoteCurrentUserToAdminWithSecret(secretVal);
+          UI.accountBusy = false;
+          UI.accountMsg = {
+            type: 'ok',
+            text: 'Permissão de Administrador ativada com sucesso! A aba Nuvem e Segurança já está liberada.'
+          };
+          renderApp();
+          showToast('Sua conta agora é Administrador! Aba Nuvem e Segurança liberada.', 'success');
+        } catch (err) {
+          console.error('Falha promoção Admin:', err);
+          UI.accountBusy = false;
+          const code = String(err?.code || '');
+          if (code === 'permission-denied') {
+            UI.accountMsg = {
+              type: 'error',
+              text: 'Chave Secreta incorreta (ou documento system_secrets/admin_key ainda não criado na aba Dados do Firestore).'
+            };
+          } else {
+            UI.accountMsg = {
+              type: 'error',
+              text: 'Não foi possível validar a chave no momento. Verifique sua conexão.'
+            };
+          }
+          renderApp();
+        }
+      },
+
+      async submitChangeAccountPassword(e) {
+        e.preventDefault();
+        if (!firestoreUser || !firestoreUser.email) return;
+        const curPass = (document.getElementById('acc-current-pass')?.value || '').trim();
+        const newPass = (document.getElementById('acc-new-pass')?.value || '').trim();
+        const confPass = (document.getElementById('acc-confirm-pass')?.value || '').trim();
+
         if (newPass.length < 6) {
-          showToast('Escolha uma nova Senha Mestra com pelo menos 6 caracteres.', 'error');
+          UI.accountMsg = { type: 'error', text: 'A nova senha deve ter no mínimo 6 caracteres.' };
+          renderApp();
           return;
         }
         if (newPass !== confPass) {
-          showToast('A confirmação da nova senha não confere.', 'error');
+          UI.accountMsg = { type: 'error', text: 'A confirmação da nova senha não confere.' };
+          renderApp();
           return;
         }
 
-        const oldToken = activeVaultAuthToken;
-        const oldPassword = activeVaultPassword;
-        activeVaultPassword = newPass;
-        activeVaultAuthToken = await deriveApiAuthToken(newPass);
-
-        if (UI.runtimeGasUrl) {
-          const ok = await saveToGoogleAppsScript(
-            UI.runtimeGasUrl,
-            appState,
-            'Rotação de Senha Mestra e recriptografia AES-256-GCM',
-            oldToken
-          );
-          if (!ok) {
-            activeVaultPassword = oldPassword;
-            activeVaultAuthToken = oldToken;
-            await saveLocalFallback(appState);
-            return;
-          }
-        } else {
-          await saveLocalFallback(appState);
-        }
-
-        if (UI.vaultRememberSession) {
-          try { sessionStorage.setItem(SESSION_VAULT_PASS_KEY, newPass); } catch (ignore) {}
-        }
-
-        UI.securityModalOpen = false;
+        UI.accountBusy = true;
+        UI.accountMsg = null;
         renderApp();
-        showToast('Senha Mestra alterada! Cofre recriptografado com AES-256-GCM.', 'success');
+
+        try {
+          const cred = EmailAuthProvider.credential(firestoreUser.email, curPass);
+          await reauthenticateWithCredential(firestoreUser, cred);
+          await updatePassword(firestoreUser, newPass);
+          UI.accountBusy = false;
+          UI.accountMsg = { type: 'ok', text: 'Senha da sua conta atualizada com sucesso!' };
+          renderApp();
+          showToast('Senha alterada com sucesso!', 'success');
+        } catch (err) {
+          console.error('Erro alterar senha:', err);
+          UI.accountBusy = false;
+          UI.accountMsg = { type: 'error', text: 'Senha atual incorreta. Verifique e tente novamente.' };
+          renderApp();
+        }
       },
 
       copyAppsScriptCode() {
-        copyTextToClipboard(APPS_SCRIPT_TEMPLATE, 'Código Code.gs V4 Blindado copiado! Cole no Google Apps Script e atualize a implantação.');
+        if (!isCurrentUserAdmin()) return;
+        copyTextToClipboard(APPS_SCRIPT_TEMPLATE, 'Código Code.gs V4 Blindado copiado!');
       },
 
-      async testAndSaveCloudUrl(inputId) {
-        const inp = document.getElementById(inputId);
-        const rawUrl = (inp ? inp.value : UI.runtimeGasUrl).trim();
-        const check = validateAndClassifyCloudUrl(rawUrl);
-
-        if (!check.valid) {
-          UI.cloudDiag = { ...check, status: 'error' };
-          renderApp();
-          showToast(check.title, 'error');
-          return;
-        }
-
-        const cleanUrl = check.kind === 'gas' ? check.url : rawUrl;
-        UI.runtimeGasUrl = cleanUrl;
-        UI.cloudDiag = {
-          status: 'loading',
-          title: 'Testando cofre criptografado na Nuvem Google...',
-          message: 'Validando Token SHA-256 e envelope AES-256-GCM...',
-          tips: []
-        };
-        renderApp();
-
-        try { localStorage.setItem(LOCAL_URL_KEY, cleanUrl); } catch (ignore) {}
-
-        // Verifica primeiro se já existem dados na nuvem se a carteira local estiver vazia
-        try {
-          const remoteData = await cloudReadRaw(cleanUrl, activeVaultAuthToken);
-          if (remoteData && remoteData.unauthorized) {
-            throw new Error('CLOUD_TOKEN_UNAUTHORIZED');
-          }
-          const isLocalEmpty = appState.people.length === 0 && appState.loans.length === 0;
-          if (remoteData && !remoteData.empty && isLocalEmpty) {
-            if (isEncryptedVaultEnvelope(remoteData)) {
-              const dec = await decryptEnvelopeToState(remoteData, activeVaultPassword);
-              appState = dec;
-              await saveLocalFallback(appState);
-              ensureValidSelections();
-              UI.syncMode = 'gas';
-              UI.syncStatus = 'synced';
-              UI.lastSyncedTime = formatDateTimeBR(appState.updatedAt);
-              UI.syncMessage = 'Cofre Cifrado & Salvo';
-              UI.cloudDiag = {
-                status: 'ok',
-                title: 'Cofre Criptografado Recuperado da Nuvem!',
-                message: `Descriptografamos ${appState.people.length} cliente(s) e ${appState.loans.length} contrato(s) com sucesso.`,
-                tips: ['Agora você pode baixar o index.html no Passo 3 para publicar no GitHub Pages.']
-              };
-              renderApp();
-              showToast('Cofre recuperado e descriptografado da nuvem!', 'success');
-              return;
-            }
-            const remoteNorm = normalizeOrMigrateState(remoteData);
-            if (remoteNorm) {
-              appState = remoteNorm;
-              ensureValidSelections();
-            }
-          }
-        } catch (probeErr) {
-          if (
-            probeErr &&
-            (probeErr.message === 'AUTH_HTML_RESPONSE' ||
-              probeErr.message === 'CLOUD_TOKEN_UNAUTHORIZED' ||
-              probeErr.message === 'WRONG_PASSWORD_OR_CORRUPTED' ||
-              probeErr.diag)
-          ) {
-            UI.syncStatus = 'error';
-            UI.cloudDiag = { ...buildFriendlyCloudErrorDiag(probeErr), status: 'error' };
-            renderApp();
-            showToast(UI.cloudDiag.title, 'error');
-            return;
-          }
-        }
-
-        const ok = await saveToGoogleAppsScript(cleanUrl, appState, 'Cofre AES-256-GCM conectado e blindado na nuvem');
-        if (ok) showToast('Conectado! Carteira criptografada com AES-256 salva na nuvem!', 'success');
-      },
-
-      async forcePullFromCloud(inputId) {
-        const inp = document.getElementById(inputId);
-        const rawUrl = (inp ? inp.value : UI.runtimeGasUrl).trim();
-        const check = validateAndClassifyCloudUrl(rawUrl);
-        if (!check.valid) {
-          UI.cloudDiag = { ...check, status: 'error' };
-          renderApp();
-          showToast(check.title, 'error');
-          return;
-        }
-        const cleanUrl = check.kind === 'gas' ? check.url : rawUrl;
-        UI.runtimeGasUrl = cleanUrl;
-        try { localStorage.setItem(LOCAL_URL_KEY, cleanUrl); } catch (ignore) {}
-        await loadFromGoogleAppsScript(cleanUrl, true);
-      },
-
-      buildCleanEmbeddedHTMLString(url) {
+      buildCleanEmbeddedHTMLString() {
         const cloneDoc = document.documentElement.cloneNode(true);
 
-        // Limpa preventivamente qualquer tag <base>, estilos compilados em runtime do Tailwind ou scripts de sandbox externo (Atari/Google Sites)
         cloneDoc.querySelectorAll('base').forEach((el) => el.remove());
         cloneDoc.querySelectorAll('head style').forEach((styleEl, idx) => {
           const txt = styleEl.textContent || '';
@@ -4261,57 +3820,31 @@ function doPost(e) {
         const clonePrint = cloneDoc.querySelector('#print-only-statement');
         if (clonePrint) clonePrint.innerHTML = '';
         if (cloneRoot) {
-          // Garante que o index.html exportado para o GitHub Pages NUNCA contenha dados renderizados no DOM!
           cloneRoot.innerHTML = `
     <div class="flex-1 flex items-center justify-center p-6">
       <div class="flex flex-col items-center gap-3 text-center">
         <div class="w-12 h-12 rounded-2xl bg-gradient-to-br from-teal-600 to-emerald-500 text-white flex items-center justify-center font-extrabold text-xl shadow-lg animate-pulse">G</div>
-        <p class="text-sm font-bold text-slate-700 dark:text-slate-200">Cofre Criptografado — Gestão de Empréstimos</p>
-        <p class="text-xs text-slate-500 dark:text-slate-400">Inicializando proteção criptográfica AES-256-GCM...</p>
+        <p class="text-sm font-bold text-slate-700 dark:text-slate-200">Gestão de Empréstimos — Carteira & Clientes</p>
+        <p class="text-xs text-slate-500 dark:text-slate-400">Conectando ao Firebase Authentication & Firestore...</p>
       </div>
     </div>`;
         }
 
-        let fullHTML = '<!DOCTYPE html>\n' + cloneDoc.outerHTML;
-        const safeUrl = url.replace(/"/g, '');
-        fullHTML = fullHTML.replace(
-          /const\s+DEFAULT_CLOUD_URL\s*=\s*"[^"]*";/,
-          `const DEFAULT_CLOUD_URL = "${safeUrl}";`
-        );
-        return fullHTML;
+        return '<!DOCTYPE html>\n' + cloneDoc.outerHTML;
       },
 
-      copyEmbeddedHTMLForGoogleSites(inputId) {
-        const inp = document.getElementById(inputId);
-        const rawUrl = (inp ? inp.value : UI.runtimeGasUrl).trim();
-        const check = validateAndClassifyCloudUrl(rawUrl);
-        if (!check.valid) {
-          UI.cloudDiag = { ...check, status: 'error' };
-          renderApp();
-          showToast('Valide primeiro sua URL no Passo 2 antes de copiar o HTML!', 'error');
-          return;
-        }
-        const cleanUrl = check.kind === 'gas' ? check.url : rawUrl;
-        const fullHTML = window.AppActions.buildCleanEmbeddedHTMLString(cleanUrl);
-
+      copyCleanHTMLForGitHubPages() {
+        if (!isCurrentUserAdmin()) return;
+        const fullHTML = window.AppActions.buildCleanEmbeddedHTMLString();
         copyTextToClipboard(
           fullHTML,
-          'HTML blindado (sem dados expostos no código) copiado! Salve como index.html no seu GitHub Pages.'
+          'Código index.html limpo copiado! Pronto para publicar no GitHub Pages.'
         );
       },
 
-      downloadEmbeddedHTMLForGoogleSites(inputId) {
-        const inp = document.getElementById(inputId);
-        const rawUrl = (inp ? inp.value : UI.runtimeGasUrl).trim();
-        const check = validateAndClassifyCloudUrl(rawUrl);
-        if (!check.valid) {
-          UI.cloudDiag = { ...check, status: 'error' };
-          renderApp();
-          showToast('Valide primeiro sua URL no Passo 2 antes de baixar o HTML!', 'error');
-          return;
-        }
-        const cleanUrl = check.kind === 'gas' ? check.url : rawUrl;
-        const fullHTML = window.AppActions.buildCleanEmbeddedHTMLString(cleanUrl);
+      downloadCleanHTMLForGitHubPages() {
+        if (!isCurrentUserAdmin()) return;
+        const fullHTML = window.AppActions.buildCleanEmbeddedHTMLString();
         const blob = new Blob([fullHTML], { type: 'text/html;charset=utf-8' });
         const dlUrl = URL.createObjectURL(blob);
         const a = document.createElement('a');
@@ -4319,23 +3852,20 @@ function doPost(e) {
         a.download = `index.html`;
         a.click();
         URL.revokeObjectURL(dlUrl);
-        showToast('Arquivo index.html blindado baixado! Pronto para publicar no GitHub Pages.');
+        showToast('Arquivo index.html baixado! Pronto para enviar ao seu repositório do GitHub Pages.');
       },
 
       async exportEncryptedBackupJSON() {
-        if (!activeVaultPassword) {
-          showToast('Desbloqueie o cofre antes de exportar.', 'error');
-          return;
-        }
-        const env = await encryptStateToEnvelope(appState, activeVaultPassword);
+        if (!isCurrentUserAdmin()) return;
+        const env = await encryptStateToEnvelope(appState, UI.currentUserUid);
         const blob = new Blob([JSON.stringify(env, null, 2)], { type: 'application/json' });
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = `cofre_cifrado_emprestimos_${UI.todayISO}.vault.json`;
+        a.download = `cofre_backup_${UI.currentUsername || 'admin'}_${UI.todayISO}.vault.json`;
         a.click();
         URL.revokeObjectURL(url);
-        showToast('Backup Criptografado (AES-256) exportado com segurança!');
+        showToast('Backup Criptografado (.vault.json) exportado!');
       },
 
       exportBackupJSON() {
@@ -4343,10 +3873,10 @@ function doPost(e) {
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = `backup_aberto_privado_${UI.todayISO}.json`;
+        a.download = `backup_carteira_${UI.currentUsername || 'usuario'}_${UI.todayISO}.json`;
         a.click();
         URL.revokeObjectURL(url);
-        showToast('Backup JSON aberto exportado! Guarde em local privado (NÃO suba no GitHub).', 'info');
+        showToast('Backup JSON exportado! Guarde em local seguro.', 'info');
       },
 
       triggerImportJSON() {
@@ -4362,21 +3892,23 @@ function doPost(e) {
             const parsed = JSON.parse(ev.target.result);
             let norm = null;
             if (isEncryptedVaultEnvelope(parsed)) {
-              norm = await decryptEnvelopeToState(parsed, activeVaultPassword);
+              // Tenta descriptografar caso seja um arquivo .vault.json antigo (pede senha via prompt rápido se necessário)
+              try {
+                norm = await decryptEnvelopeToState(parsed, UI.currentUserUid);
+              } catch {
+                showToast('Para restaurar seus dados anteriores, importe o arquivo .json aberto que você salvou.', 'error');
+                return;
+              }
             } else {
               norm = normalizeOrMigrateState(parsed.data || parsed);
             }
             if (!norm) {
-              showToast('Arquivo de backup inválido.', 'error');
+              showToast('Arquivo JSON inválido.', 'error');
               return;
             }
-            await persistState(norm, 'Carteira restaurada via Backup', 'Backup importado e criptografado na nuvem!');
-          } catch (err) {
-            if (err && err.message === 'WRONG_PASSWORD_OR_CORRUPTED') {
-              showToast('Este backup está criptografado com outra Senha Mestra.', 'error');
-            } else {
-              showToast('Erro ao ler o arquivo JSON.', 'error');
-            }
+            await persistState(norm, 'Carteira restaurada via Backup JSON', 'Backup importado e salvo na sua conta do Firebase!');
+          } catch {
+            showToast('Erro ao ler o arquivo JSON.', 'error');
           }
         };
         reader.readAsText(file);
@@ -4408,21 +3940,22 @@ function doPost(e) {
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = `planilha_geral_emprestimos_${UI.todayISO}.csv`;
+        a.download = `planilha_emprestimos_${UI.currentUsername || 'carteira'}_${UI.todayISO}.csv`;
         a.click();
         URL.revokeObjectURL(url);
-        showToast('Planilha CSV geral exportada!');
+        showToast('Planilha CSV exportada!');
       },
 
       confirmClearEmptyVault() {
+        if (!isCurrentUserAdmin()) return;
         UI.confirmModal = {
-          title: 'Zerar Cofre da Carteira?',
-          message: 'Atenção: isso removerá todos os clientes e contratos atuais do cofre. Exporte um Backup Criptografado (.vault.json) antes se quiser guardar uma cópia.',
+          title: 'Zerar Carteira desta Conta?',
+          message: 'Atenção: isso removerá todos os clientes e contratos salvos na sua conta atual. Exporte um Backup JSON antes se quiser guardar uma cópia.',
           confirmLabel: 'Sim, zerar carteira',
           onConfirm: async () => {
             UI.confirmModal = null;
             const emptyState = createInitialPortfolioState();
-            await persistState(emptyState, 'Cofre zerado manualmente', 'Carteira zerada com sucesso.');
+            await persistState(emptyState, 'Carteira zerada manualmente', 'Carteira zerada com sucesso.');
           }
         };
         renderApp();
@@ -4465,28 +3998,19 @@ function doPost(e) {
       }
       if (UI.syncStatus === 'synced') {
         return `
-          <div class="h-8 inline-flex items-center gap-1.5 px-2.5 sm:px-3 rounded-xl text-[11px] sm:text-xs font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-950/70 dark:text-emerald-300 dark:border-emerald-800 shrink-0" title="Nuvem Conectada & Salva">
+          <div class="h-8 inline-flex items-center gap-1.5 px-2.5 sm:px-3 rounded-xl text-[11px] sm:text-xs font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-950/70 dark:text-emerald-300 dark:border-emerald-800 shrink-0" title="Sincronizado na nuvem">
             <span class="w-2 h-2 rounded-full bg-emerald-500 shrink-0"></span>
             <span class="lg:hidden">Salvo</span>
-            <span class="hidden lg:inline">Nuvem Conectada & Salva</span>
+            <span class="hidden lg:inline">Sincronizado</span>
             <button type="button" onclick="AppActions.syncNow()" title="Sincronizar agora" class="p-0.5 rounded hover:bg-emerald-200/60 dark:hover:bg-emerald-800/50 cursor-pointer flex items-center justify-center">
               <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>
             </button>
           </div>`;
       }
-      if (UI.syncStatus === 'error') {
-        return `
-          <button type="button" onclick="AppActions.openCloudModal()" title="Reconectar Nuvem" class="h-8 inline-flex items-center gap-1.5 px-2.5 sm:px-3 rounded-xl text-[11px] sm:text-xs font-bold bg-rose-50 text-rose-700 border border-rose-300 dark:bg-rose-950/80 dark:text-rose-300 cursor-pointer shrink-0">
-            <i data-lucide="cloud-off" class="w-3.5 h-3.5 shrink-0"></i>
-            <span class="lg:hidden">Reconectar</span>
-            <span class="hidden lg:inline">Reconectar Nuvem</span>
-          </button>`;
-      }
       return `
-        <button type="button" onclick="AppActions.openCloudModal()" title="Configurar Nuvem" class="h-8 inline-flex items-center gap-1.5 px-2.5 sm:px-3 rounded-xl text-[11px] sm:text-xs font-bold bg-amber-50 text-amber-800 border border-amber-300 dark:bg-amber-950/80 dark:text-amber-300 hover:bg-amber-100 cursor-pointer shrink-0">
-          <i data-lucide="cloud-cog" class="w-3.5 h-3.5 shrink-0"></i>
-          <span class="lg:hidden">Nuvem</span>
-          <span class="hidden lg:inline">Configurar Nuvem</span>
+        <button type="button" onclick="AppActions.syncNow()" title="Tentar sincronizar novamente" class="h-8 inline-flex items-center gap-1.5 px-2.5 sm:px-3 rounded-xl text-[11px] sm:text-xs font-bold bg-rose-50 text-rose-700 border border-rose-300 dark:bg-rose-950/80 dark:text-rose-300 cursor-pointer shrink-0">
+          <i data-lucide="refresh-cw" class="w-3.5 h-3.5 shrink-0"></i>
+          <span>Reconectar</span>
         </button>`;
     }
 
@@ -4509,22 +4033,7 @@ function doPost(e) {
 
       return `
         <div class="space-y-6">
-          ${UI.syncMode === 'local' ? `
-            <div class="rounded-2xl p-4 bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div class="flex items-start gap-3">
-                <i data-lucide="shield-alert" class="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5"></i>
-                <div>
-                  <h4 class="text-sm font-extrabold text-amber-950 dark:text-amber-200">Conecte seu Cofre na Nuvem (GitHub Pages & Apps Script V4)</h4>
-                  <p class="text-xs text-amber-800 dark:text-amber-300/90 mt-0.5">
-                    No momento seus dados estão salvos apenas no cofre local deste navegador. Vincule o Google Apps Script V4 na aba Nuvem e Segurança para sincronizar entre dispositivos.
-                  </p>
-                </div>
-              </div>
-              <button type="button" onclick="AppActions.setTab('cloud')" class="shrink-0 px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-extrabold shadow-xs cursor-pointer">
-                Abrir Nuvem e Segurança
-              </button>
-            </div>
-          ` : ''}
+
 
           <!-- BANNER HERO: PRÓXIMA COBRANÇA / VENCIMENTO -->
           ${nextGrp ? `
@@ -5715,19 +5224,25 @@ function doPost(e) {
     }
 
     // ============================================================================
-    // ABA 6: NUVEM E SEGURANÇA (COFRE AES-256-GCM, SENHA MESTRA, APPS SCRIPT V4 & BACKUPS)
+    // ABA 6: NUVEM E SEGURANÇA (EXCLUSIVA DO ADMINISTRADOR)
     // ============================================================================
     function renderCloudSecurityTab() {
+      if (!isCurrentUserAdmin()) {
+        return `
+          <div class="bg-white dark:bg-slate-900 rounded-2xl p-10 text-center border border-slate-200 dark:border-slate-800">
+            <p class="text-sm font-extrabold text-rose-600">Acesso restrito ao Administrador.</p>
+          </div>
+        `;
+      }
+
       const isCloudSynced = UI.syncStatus === 'synced';
       const syncLabel = isCloudSynced
-        ? `Conectado e Sincronizado${UI.lastSyncedTime ? ` (${UI.lastSyncedTime})` : ''}`
-        : UI.runtimeGasUrl
-        ? (UI.syncMessage || 'Aguardando sincronização')
-        : 'Somente Cofre Local (Nuvem não vinculada)';
+        ? `Firebase Firestore Ativo${UI.lastSyncedTime ? ` (${UI.lastSyncedTime})` : ''}`
+        : (UI.syncMessage || 'Sincronizando...');
 
       return `
         <div class="space-y-6">
-          <!-- PAINEL DE SEGURANÇA DO COFRE & SENHA MESTRA -->
+          <!-- PAINEL EXCLUSIVO ADMIN: FIREBASE, CONTA ADMIN & BACKUPS -->
           <div class="bg-white dark:bg-slate-900 rounded-2xl p-6 border border-slate-200/80 dark:border-slate-800 shadow-sm space-y-5">
             <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-slate-100 dark:border-slate-800">
               <div class="flex items-start gap-3.5">
@@ -5735,81 +5250,106 @@ function doPost(e) {
                   <i data-lucide="shield-check" class="w-5 h-5"></i>
                 </div>
                 <div>
-                  <span class="text-[11px] font-extrabold uppercase tracking-wider text-teal-600 dark:text-teal-400">Proteção Zero-Knowledge Ativa</span>
-                  <h3 class="text-lg font-extrabold text-slate-900 dark:text-white">Segurança do Cofre & Criptografia</h3>
-                  <p class="text-xs text-slate-500 dark:text-slate-400">Gerencie sua Senha Mestra, bloqueio imediato de sessão e cópias de segurança criptografadas.</p>
+                  <div class="flex flex-wrap items-center gap-2">
+                    <span class="text-[11px] font-extrabold uppercase tracking-wider text-teal-600 dark:text-teal-400">Painel Exclusivo do Administrador</span>
+                    <span class="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300 border border-amber-300 dark:border-amber-800">ADMIN: ${escapeHTML(UI.currentUsername)}</span>
+                  </div>
+                  <h3 class="text-lg font-extrabold text-slate-900 dark:text-white mt-0.5">Nuvem Firebase, Segurança & Backups</h3>
+                  <p class="text-xs text-slate-500 dark:text-slate-400">Esta aba é invisível e inacessível para todos os demais usuários cadastrados no sistema.</p>
                 </div>
               </div>
 
               <div class="flex flex-wrap items-center gap-2">
-                <button type="button" onclick="AppActions.openSecurityModal()" class="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-teal-600 hover:bg-teal-500 text-white text-xs font-extrabold shadow-xs cursor-pointer">
-                  <i data-lucide="key-round" class="w-3.5 h-3.5"></i> Trocar Senha Mestra
+                <button type="button" onclick="AppActions.openAccountModal()" class="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-teal-600 hover:bg-teal-500 text-white text-xs font-extrabold shadow-xs cursor-pointer">
+                  <i data-lucide="user-cog" class="w-3.5 h-3.5"></i> Minha Conta & Senha
                 </button>
                 <button type="button" onclick="AppActions.syncNow()" class="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs font-bold cursor-pointer">
-                  <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i> Sincronizar Agora
+                  <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i> Sincronizar Firebase
                 </button>
-                <button type="button" onclick="AppActions.lockVaultNow()" class="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 text-xs font-extrabold cursor-pointer">
-                  <i data-lucide="lock" class="w-3.5 h-3.5"></i> Trancar Cofre
+                <button type="button" onclick="AppActions.logoutAccount()" class="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 text-xs font-extrabold cursor-pointer">
+                  <i data-lucide="log-out" class="w-3.5 h-3.5"></i> Sair da Conta
                 </button>
               </div>
             </div>
 
-            <!-- Indicadores de Segurança -->
+            <!-- Indicadores da Infraestrutura Firebase -->
             <div class="grid grid-cols-1 sm:grid-cols-3 gap-3.5 text-xs">
               <div class="p-4 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/80 dark:border-emerald-800/70">
-                <span class="text-[11px] font-extrabold uppercase tracking-wider text-emerald-800 dark:text-emerald-300 block">Criptografia de Dados</span>
-                <strong class="text-sm font-extrabold text-emerald-950 dark:text-emerald-100 mt-1 block">AES-256-GCM Ponta a Ponta</strong>
-                <span class="text-[11px] text-emerald-700/90 dark:text-emerald-300/80 mt-0.5 block">PBKDF2-SHA256 (${PBKDF2_ITERATIONS.toLocaleString('pt-BR')} iterações)</span>
+                <span class="text-[11px] font-extrabold uppercase tracking-wider text-emerald-800 dark:text-emerald-300 block">Banco de Dados na Nuvem</span>
+                <strong class="text-sm font-extrabold text-emerald-950 dark:text-emerald-100 mt-1 block truncate">${escapeHTML(syncLabel)}</strong>
+                <span class="text-[11px] text-emerald-700/90 dark:text-emerald-300/80 mt-0.5 block">Projeto: <code>${escapeHTML(FIREBASE_CONFIG.projectId)}</code></span>
               </div>
 
               <div class="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700">
-                <span class="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400 block">Autenticação da API Nuvem</span>
-                <strong class="text-sm font-extrabold text-slate-900 dark:text-white mt-1 block">Token SHA-256 Vinculado</strong>
-                <span class="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 block">Leitura e escrita bloqueadas sem senha</span>
+                <span class="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400 block">Isolamento Multi-Usuários</span>
+                <strong class="text-sm font-extrabold text-slate-900 dark:text-white mt-1 block">Security Rules por UID</strong>
+                <span class="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 block">Cada usuário acessa apenas a própria carteira</span>
               </div>
 
               <div class="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700">
-                <span class="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400 block">Status da Nuvem</span>
-                <strong class="text-sm font-extrabold ${isCloudSynced ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'} mt-1 block truncate">${escapeHTML(syncLabel)}</strong>
-                <span class="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 block">${appState.people.length} cliente(s) • ${appState.loans.length} contrato(s) no cofre</span>
+                <span class="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400 block">Resumo da Sua Carteira Admin</span>
+                <strong class="text-sm font-extrabold text-teal-700 dark:text-teal-300 mt-1 block">${appState.people.length} cliente(s) • ${appState.loans.length} contrato(s)</strong>
+                <span class="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 block truncate">UID: <code>${escapeHTML(UI.currentUserUid.slice(0, 14))}...</code></span>
               </div>
             </div>
 
-            <!-- Barra de Backups e Restauração -->
-            <div class="pt-2 flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-700/70">
+            <!-- Restaurar seu Backup JSON & Exportar Cópias -->
+            <div class="p-4 rounded-xl bg-teal-50/50 dark:bg-slate-800/60 border border-teal-200/80 dark:border-slate-700 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
               <div>
-                <h4 class="text-xs font-extrabold uppercase tracking-wider text-slate-700 dark:text-slate-200">Backups & Exportação da Carteira</h4>
-                <p class="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">Prefira sempre o Backup Cifrado (<code>.vault.json</code>) para guardar cópias na nuvem ou no computador.</p>
+                <h4 class="text-xs font-extrabold uppercase tracking-wider text-teal-800 dark:text-teal-300 flex items-center gap-1.5">
+                  <i data-lucide="database-backup" class="w-4 h-4"></i>
+                  Importar seu Backup JSON & Exportar Cópias
+                </h4>
+                <p class="text-xs text-slate-600 dark:text-slate-300 mt-1">
+                  Clique em <strong>Importar Backup JSON</strong> ao lado para carregar os clientes e empréstimos do seu arquivo <code>.json</code> diretamente para a sua conta no Firebase!
+                </p>
               </div>
-              <div class="flex flex-wrap items-center gap-2">
-                <button type="button" onclick="AppActions.exportEncryptedBackupJSON()" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white hover:bg-slate-100 dark:bg-slate-900 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-extrabold text-teal-700 dark:text-teal-300 cursor-pointer">
-                  <i data-lucide="shield-check" class="w-3.5 h-3.5"></i> Backup Cifrado (.vault)
+              <div class="flex flex-wrap items-center gap-2 shrink-0">
+                <button type="button" onclick="AppActions.triggerImportJSON()" class="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-extrabold shadow-sm cursor-pointer">
+                  <i data-lucide="upload" class="w-4 h-4"></i> Importar Backup JSON
                 </button>
-                <button type="button" onclick="AppActions.exportBackupJSON()" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white hover:bg-slate-100 dark:bg-slate-900 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-bold cursor-pointer" title="Exporta JSON sem criptografia (guarde offline!)">
-                  <i data-lucide="download" class="w-3.5 h-3.5 text-slate-600"></i> JSON Privado
+                <button type="button" onclick="AppActions.exportBackupJSON()" class="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-white hover:bg-slate-100 dark:bg-slate-900 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-bold cursor-pointer">
+                  <i data-lucide="download" class="w-3.5 h-3.5 text-teal-600"></i> Baixar JSON
                 </button>
-                <button type="button" onclick="AppActions.triggerImportJSON()" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white hover:bg-slate-100 dark:bg-slate-900 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-bold cursor-pointer">
-                  <i data-lucide="upload" class="w-3.5 h-3.5 text-amber-600"></i> Importar Backup
-                </button>
-                <button type="button" onclick="AppActions.exportGeneralCSV()" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white hover:bg-slate-100 dark:bg-slate-900 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-bold cursor-pointer">
+                <button type="button" onclick="AppActions.exportGeneralCSV()" class="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-white hover:bg-slate-100 dark:bg-slate-900 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-bold cursor-pointer">
                   <i data-lucide="file-spreadsheet" class="w-3.5 h-3.5 text-emerald-600"></i> Exportar CSV
                 </button>
-                <button type="button" onclick="AppActions.confirmClearEmptyVault()" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/40 border border-rose-200/70 dark:border-rose-800/60 text-rose-600 dark:text-rose-400 text-xs font-bold cursor-pointer">
-                  <i data-lucide="trash-2" class="w-3.5 h-3.5"></i> Zerar Cofre
+                <button type="button" onclick="AppActions.confirmClearEmptyVault()" class="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-xl bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/40 border border-rose-200/70 dark:border-rose-800/60 text-rose-600 dark:text-rose-400 text-xs font-bold cursor-pointer">
+                  <i data-lucide="trash-2" class="w-3.5 h-3.5"></i> Zerar Carteira
                 </button>
               </div>
             </div>
           </div>
 
-          <!-- CENTRAL DE CONEXÃO COM GOOGLE APPS SCRIPT V4 & PUBLICAÇÃO GITHUB PAGES -->
-          <div class="bg-white dark:bg-slate-900 rounded-2xl p-6 border border-slate-200/80 dark:border-slate-800 shadow-sm space-y-5">
-            <div class="pb-4 border-b border-slate-100 dark:border-slate-800">
-              <span class="text-[11px] font-extrabold uppercase tracking-wider text-teal-600 dark:text-teal-400">Sincronização na Nuvem • GitHub Pages + Google Apps Script V4</span>
-              <h3 class="text-lg font-extrabold text-slate-900 dark:text-white">Configuração da Nuvem & Publicação</h3>
-              <p class="text-xs text-slate-500">Conecte ou atualize sua URL <code>/exec</code> do Google Apps Script V4 e gere o <code>index.html</code> limpo para o GitHub Pages.</p>
+          <!-- PUBLICAÇÃO NO GITHUB PAGES -->
+          <div class="bg-white dark:bg-slate-900 rounded-2xl p-6 border border-slate-200/80 dark:border-slate-800 shadow-sm space-y-4">
+            <div class="flex flex-col md:flex-row md:items-center justify-between gap-4">
+              <div>
+                <span class="text-[11px] font-extrabold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">Hospedagem Pública Segura • GitHub Pages</span>
+                <h3 class="text-base font-extrabold text-slate-900 dark:text-white mt-0.5">Gerar arquivo <code>index.html</code> para o GitHub Pages</h3>
+                <p class="text-xs text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">
+                  O arquivo gerado já está conectado ao seu Firebase (<code>${escapeHTML(FIREBASE_CONFIG.projectId)}</code>) e <strong>não contém nenhum dado pessoal no código-fonte</strong>. Lembre-se de adicionar seu domínio <code>seu-usuario.github.io</code> no Firebase em <em>Authentication → Settings → Domínios autorizados</em>.
+                </p>
+              </div>
+              <div class="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onclick="AppActions.downloadCleanHTMLForGitHubPages()"
+                  class="inline-flex items-center gap-2 px-4 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold shadow-md shadow-emerald-600/20 cursor-pointer"
+                >
+                  <i data-lucide="download" class="w-4 h-4"></i>
+                  Baixar index.html (GitHub Pages)
+                </button>
+                <button
+                  type="button"
+                  onclick="AppActions.copyCleanHTMLForGitHubPages()"
+                  class="inline-flex items-center gap-1.5 px-3.5 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-extrabold cursor-pointer"
+                >
+                  <i data-lucide="code-2" class="w-4 h-4"></i>
+                  Copiar HTML
+                </button>
+              </div>
             </div>
-
-            ${renderCloudSetupGrid('tab-cloud-url-input')}
           </div>
         </div>
       `;
@@ -6177,74 +5717,121 @@ function doPost(e) {
         `;
       }
 
-      // 5. Modal Nuvem Google Sites
-      if (UI.cloudModalOpen) {
-        html += `
-          <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/65 backdrop-blur-xs overflow-y-auto">
-            <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-4xl w-full border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden my-8">
-              <div class="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
-                <div>
-                  <h3 class="text-base font-extrabold">Cofre na Nuvem (GitHub Pages + Google Apps Script V4)</h3>
-                  <p class="text-xs text-slate-500">Criptografia ponta a ponta AES-256-GCM + proteção por Token SHA-256</p>
-                </div>
-                <button type="button" onclick="AppActions.closeCloudModal()" class="text-slate-400 hover:text-slate-600 cursor-pointer">✕</button>
-              </div>
-              <div class="p-6 max-h-[82vh] overflow-y-auto">
-                ${renderCloudSetupGrid('modal-cloud-url-input')}
-              </div>
-            </div>
-          </div>
-        `;
-      }
-
-      // 5B. Modal Segurança do Cofre & Troca de Senha Mestra
-      if (UI.securityModalOpen) {
+      // 5. Modal Minha Conta (Trocar Senha, Importar/Exportar Backup do Usuário & Ativar Permissão de Admin via Chave Secreta)
+      if (UI.accountModalOpen) {
+        const isAdm = isCurrentUserAdmin();
         html += `
           <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/65 backdrop-blur-xs overflow-y-auto">
             <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-md w-full border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden my-6">
               <div class="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
-                <div class="flex items-center gap-2.5">
-                  <div class="w-9 h-9 rounded-xl bg-teal-50 dark:bg-teal-950/80 text-teal-600 dark:text-teal-400 flex items-center justify-center">
-                    <i data-lucide="shield-check" class="w-5 h-5"></i>
+                <div class="flex items-center gap-3">
+                  <div class="w-10 h-10 rounded-xl bg-gradient-to-br from-teal-600 to-emerald-500 text-white flex items-center justify-center font-extrabold text-sm shadow-xs">
+                    ${escapeHTML(getInitials(UI.currentUsername))}
                   </div>
                   <div>
-                    <h3 class="text-base font-extrabold">Segurança do Cofre E2EE</h3>
-                    <p class="text-xs text-slate-500">AES-256-GCM • PBKDF2 (150.000 iterações)</p>
+                    <div class="flex items-center gap-2">
+                      <h3 class="text-base font-extrabold text-slate-900 dark:text-white">${escapeHTML(UI.currentUsername)}</h3>
+                      <span class="px-2 py-0.5 rounded-full text-[10px] font-extrabold uppercase ${
+                        isAdm
+                          ? 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300 border border-amber-300 dark:border-amber-800'
+                          : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+                      }">${isAdm ? 'Admin' : 'Usuário'}</span>
+                    </div>
+                    <p class="text-[11px] text-slate-500">Conta sincronizada na nuvem</p>
                   </div>
                 </div>
-                <button type="button" onclick="AppActions.closeSecurityModal()" class="text-slate-400 hover:text-slate-600 cursor-pointer">✕</button>
+                <button type="button" onclick="AppActions.closeAccountModal()" class="text-slate-400 hover:text-slate-600 cursor-pointer">✕</button>
               </div>
 
-              <form onsubmit="AppActions.submitChangeMasterPassword(event)" class="p-6 space-y-4">
-                <div class="p-3.5 rounded-xl bg-emerald-50/80 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/70 text-xs text-emerald-900 dark:text-emerald-200 leading-relaxed">
-                  <strong>Cofre Ativo:</strong> Todos os dados enviados à nuvem e salvos localmente estão criptografados. Ao alterar sua Senha Mestra, toda a carteira é recriptografada e o Token SHA-256 da nuvem é atualizado automaticamente.
-                </div>
+              <div class="p-6 space-y-5 max-h-[80vh] overflow-y-auto">
+                ${UI.accountMsg ? `
+                  <div class="p-3.5 rounded-xl text-xs font-bold border ${
+                    UI.accountMsg.type === 'ok'
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-800 dark:bg-emerald-950/60 dark:border-emerald-800 dark:text-emerald-200'
+                      : 'bg-rose-50 border-rose-200 text-rose-800 dark:bg-rose-950/60 dark:border-rose-800 dark:text-rose-200'
+                  }">
+                    ${escapeHTML(UI.accountMsg.text)}
+                  </div>
+                ` : ''}
 
-                <div>
-                  <label class="block text-xs font-bold mb-1">Senha Mestra Atual *</label>
-                  <input id="sec-current-pass" type="password" required autocomplete="current-password" placeholder="Digite sua senha atual" class="w-full px-3.5 py-2.5 rounded-xl text-sm font-bold bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
-                </div>
-
-                <div>
-                  <label class="block text-xs font-bold mb-1">Nova Senha Mestra (mín. 6 caracteres) *</label>
-                  <input id="sec-new-pass" type="password" required minlength="6" autocomplete="new-password" placeholder="Nova senha forte" class="w-full px-3.5 py-2.5 rounded-xl text-sm font-bold bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
-                </div>
-
-                <div>
-                  <label class="block text-xs font-bold mb-1">Confirmar Nova Senha Mestra *</label>
-                  <input id="sec-confirm-pass" type="password" required minlength="6" autocomplete="new-password" placeholder="Repita a nova senha" class="w-full px-3.5 py-2.5 rounded-xl text-sm font-bold bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
-                </div>
-
-                <div class="flex items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
-                  <button type="button" onclick="AppActions.lockVaultNow()" class="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl text-xs font-extrabold bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400 cursor-pointer">
-                    <i data-lucide="lock" class="w-3.5 h-3.5"></i> Trancar Agora
-                  </button>
-                  <div class="flex items-center gap-2">
-                    <button type="button" onclick="AppActions.closeSecurityModal()" class="px-3.5 py-2.5 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 cursor-pointer">Cancelar</button>
-                    <button type="submit" class="px-4 py-2.5 rounded-xl text-xs font-extrabold bg-teal-600 hover:bg-teal-500 text-white shadow-sm cursor-pointer">Atualizar Senha</button>
+                <!-- Backup Rápido Pessoal (útil também para qualquer usuário exportar/importar seus próprios dados) -->
+                <div class="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700 space-y-2.5">
+                  <span class="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400 block">Meus Dados & Backup</span>
+                  <div class="grid grid-cols-2 gap-2">
+                    <button type="button" onclick="AppActions.exportBackupJSON()" class="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-bold cursor-pointer">
+                      <i data-lucide="download" class="w-3.5 h-3.5 text-teal-600"></i> Exportar JSON
+                    </button>
+                    <button type="button" onclick="AppActions.triggerImportJSON()" class="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-bold cursor-pointer">
+                      <i data-lucide="upload" class="w-3.5 h-3.5 text-amber-600"></i> Importar JSON
+                    </button>
                   </div>
                 </div>
-              </form>
+
+                <!-- Alterar Senha da Conta -->
+                <form onsubmit="AppActions.submitChangeAccountPassword(event)" class="space-y-3 pt-1 border-t border-slate-100 dark:border-slate-800">
+                  <span class="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400 block">Alterar Minha Senha</span>
+                  <div>
+                    <input id="acc-current-pass" type="password" required autocomplete="current-password" placeholder="Senha atual" class="w-full px-3.5 py-2 rounded-xl text-xs font-bold bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
+                  </div>
+                  <div class="grid grid-cols-2 gap-2">
+                    <input id="acc-new-pass" type="password" required minlength="6" autocomplete="new-password" placeholder="Nova senha (mín. 6)" class="w-full px-3 py-2 rounded-xl text-xs font-bold bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
+                    <input id="acc-confirm-pass" type="password" required minlength="6" autocomplete="new-password" placeholder="Confirmar nova" class="w-full px-3 py-2 rounded-xl text-xs font-bold bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
+                  </div>
+                  <button type="submit" ${UI.accountBusy ? 'disabled' : ''} class="w-full py-2.5 rounded-xl text-xs font-extrabold bg-slate-900 hover:bg-slate-800 dark:bg-teal-600 dark:hover:bg-teal-500 text-white cursor-pointer disabled:opacity-50">
+                    Salvar Nova Senha
+                  </button>
+                </form>
+
+                <!-- Seção de Promoção para Admin via Chave Secreta (oculta se já for Admin) -->
+                ${!isAdm ? `
+                  <details class="group pt-2 border-t border-slate-100 dark:border-slate-800">
+                    <summary class="text-[11px] font-extrabold text-slate-400 hover:text-teal-600 dark:hover:text-teal-400 cursor-pointer list-none flex items-center justify-between">
+                      <span class="inline-flex items-center gap-1.5">
+                        <i data-lucide="key-round" class="w-3.5 h-3.5"></i>
+                        Possui Chave de Administrador?
+                      </span>
+                      <span class="text-[10px] group-open:rotate-180 transition-transform">▼</span>
+                    </summary>
+                    <form onsubmit="AppActions.submitPromoteToAdmin(event)" class="mt-3 p-3.5 rounded-xl bg-amber-50/60 dark:bg-amber-950/20 border border-amber-200/80 dark:border-amber-800/60 space-y-2.5">
+                      <p class="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
+                        Informe a <strong>Chave Secreta de Admin</strong> cadastrada no Firestore para liberar permissões de administrador nesta conta:
+                      </p>
+                      <input
+                        id="admin-secret-key-input"
+                        type="password"
+                        required
+                        placeholder="Digite a Chave Secreta de Admin"
+                        class="w-full px-3 py-2 rounded-lg text-xs font-bold bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-700"
+                      />
+                      <button
+                        type="submit"
+                        ${UI.accountBusy ? 'disabled' : ''}
+                        class="w-full py-2 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-extrabold cursor-pointer disabled:opacity-50"
+                      >
+                        ${UI.accountBusy ? 'Validando no Firebase...' : 'Validar Chave e Tornar Admin'}
+                      </button>
+                    </form>
+                  </details>
+                ` : `
+                  <div class="pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs">
+                    <span class="text-emerald-600 dark:text-emerald-400 font-extrabold inline-flex items-center gap-1.5">
+                      <i data-lucide="shield-check" class="w-4 h-4"></i> Permissão Admin Ativa
+                    </span>
+                    <button type="button" onclick="AppActions.closeAccountModal(); AppActions.setTab('cloud');" class="text-teal-600 dark:text-teal-400 font-extrabold hover:underline cursor-pointer">
+                      Abrir Nuvem e Segurança →
+                    </button>
+                  </div>
+                `}
+
+                <div class="pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between">
+                  <button type="button" onclick="AppActions.logoutAccount()" class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-extrabold bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400 cursor-pointer">
+                    <i data-lucide="log-out" class="w-3.5 h-3.5"></i> Sair da Conta
+                  </button>
+                  <button type="button" onclick="AppActions.closeAccountModal()" class="px-4 py-2 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 cursor-pointer">
+                    Fechar
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
         `;
@@ -6286,15 +5873,28 @@ function doPost(e) {
     }
 
     // ============================================================================
-    // TELA DE BLOQUEIO DO COFRE CRIPTOGRAFADO (GATEKEEPER GITHUB PAGES)
+    // TELA DE LOGIN E CADASTRO DE USUÁRIO (NOME DE USUÁRIO + SENHA)
     // ============================================================================
-    function renderVaultLockScreenHTML() {
-      const isSetup = UI.vaultDetectedMode === 'first_setup';
-      const hasCloudUrl = Boolean(UI.runtimeGasUrl);
+    function renderAuthScreenHTML() {
+      if (UI.authInitializing) {
+        return `
+          <div class="min-h-screen flex items-center justify-center p-6 bg-slate-50 dark:bg-slate-950">
+            <div class="flex flex-col items-center gap-3 text-center">
+              <div class="w-12 h-12 rounded-2xl bg-gradient-to-br from-teal-600 to-emerald-500 text-white flex items-center justify-center font-extrabold text-xl shadow-lg animate-pulse">
+                G
+              </div>
+              <p class="text-sm font-bold text-slate-700 dark:text-slate-200">Verificando sessão...</p>
+              <p class="text-xs text-slate-500 dark:text-slate-400">Conectando ao banco na nuvem</p>
+            </div>
+          </div>
+        `;
+      }
+
+      const isRegister = UI.authMode === 'register';
 
       return `
         <div class="min-h-screen flex flex-col justify-between p-4 sm:p-6 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 relative overflow-hidden">
-          <!-- Barra superior minimalista -->
+          <!-- Barra superior -->
           <div class="max-w-md w-full mx-auto flex items-center justify-between pt-1">
             <div class="inline-flex items-center gap-2">
               <div class="w-8 h-8 rounded-xl bg-gradient-to-br from-teal-600 to-emerald-500 text-white flex items-center justify-center font-extrabold text-sm shadow-sm">
@@ -6312,35 +5912,55 @@ function doPost(e) {
             </button>
           </div>
 
-          <!-- Cartão Central do Cofre -->
+          <!-- Cartão Central de Login / Cadastro -->
           <div class="max-w-md w-full mx-auto my-6 bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 rounded-3xl p-6 sm:p-8 shadow-xl space-y-6">
             <div class="flex flex-col items-center text-center gap-3">
               <div class="w-14 h-14 rounded-2xl bg-gradient-to-br from-teal-600 to-emerald-500 text-white flex items-center justify-center shadow-lg shadow-teal-600/20">
-                <i data-lucide="${isSetup ? 'shield-plus' : 'lock'}" class="w-7 h-7"></i>
+                <i data-lucide="${isRegister ? 'user-plus' : 'log-in'}" class="w-7 h-7"></i>
               </div>
-              <div class="space-y-1.5">
-                <span class="inline-flex items-center gap-1 text-[10px] font-extrabold uppercase tracking-widest text-teal-700 dark:text-teal-300 bg-teal-50 dark:bg-teal-950/80 border border-teal-200 dark:border-teal-800 px-2.5 py-0.5 rounded-full">
-                  <i data-lucide="shield-check" class="w-3 h-3"></i>
-                  Criptografia Ponta a Ponta • AES-256-GCM
-                </span>
+              <div class="space-y-1">
                 <h1 class="text-xl sm:text-2xl font-extrabold text-slate-900 dark:text-white tracking-tight">
-                  ${isSetup ? 'Criar Senha Mestra do Cofre' : 'Cofre Protegido'}
+                  ${isRegister ? 'Criar Nova Conta' : 'Acessar Minha Carteira'}
                 </h1>
                 <p class="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
                   ${
-                    isSetup
-                      ? 'Defina uma Senha Mestra para criptografar sua carteira neste dispositivo e na nuvem.'
-                      : hasCloudUrl
-                      ? 'Digite sua Senha Mestra para autenticar na nuvem e descriptografar sua carteira de clientes.'
-                      : 'Digite sua Senha Mestra para descriptografar o cofre salvo neste navegador.'
+                    isRegister
+                      ? 'Escolha um nome de usuário e crie sua senha para iniciar sua carteira de empréstimos na nuvem.'
+                      : 'Entre com seu nome de usuário e senha para acessar seus clientes e contratos.'
                   }
                 </p>
               </div>
             </div>
 
+            <!-- Seletor Entrar / Criar Conta -->
+            <div class="grid grid-cols-2 gap-1.5 p-1 rounded-2xl bg-slate-100 dark:bg-slate-800">
+              <button
+                type="button"
+                onclick="AppActions.switchAuthMode('login')"
+                class="py-2.5 rounded-xl text-xs font-extrabold transition-all cursor-pointer ${
+                  !isRegister
+                    ? 'bg-white dark:bg-slate-900 text-teal-700 dark:text-teal-300 shadow-xs'
+                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                }"
+              >
+                Entrar
+              </button>
+              <button
+                type="button"
+                onclick="AppActions.switchAuthMode('register')"
+                class="py-2.5 rounded-xl text-xs font-extrabold transition-all cursor-pointer ${
+                  isRegister
+                    ? 'bg-white dark:bg-slate-900 text-teal-700 dark:text-teal-300 shadow-xs'
+                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                }"
+              >
+                Criar Conta
+              </button>
+            </div>
+
             ${UI.vaultNotice ? `
               <div class="p-3 rounded-xl bg-teal-50 dark:bg-teal-950/60 border border-teal-200 dark:border-teal-800 text-teal-900 dark:text-teal-200 text-xs font-semibold flex items-start gap-2">
-                <i data-lucide="info" class="w-4 h-4 shrink-0 mt-0.5"></i>
+                <i data-lucide="check-circle-2" class="w-4 h-4 shrink-0 mt-0.5"></i>
                 <span>${escapeHTML(UI.vaultNotice)}</span>
               </div>
             ` : ''}
@@ -6352,92 +5972,60 @@ function doPost(e) {
               </div>
             ` : ''}
 
-            <form onsubmit="AppActions.submitVaultUnlock(event)" class="space-y-4">
+            <form onsubmit="AppActions.submitAuthForm(event)" class="space-y-4">
+              <div>
+                <label for="auth-username-input" class="block text-xs font-extrabold text-slate-700 dark:text-slate-300 mb-1.5">
+                  Nome de Usuário
+                </label>
+                <input
+                  id="auth-username-input"
+                  type="text"
+                  required
+                  autofocus
+                  autocomplete="username"
+                  placeholder="Ex: joaosilva"
+                  class="w-full px-4 py-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-white text-sm font-bold focus:outline-none focus:ring-2 focus:ring-teal-500"
+                />
+              </div>
+
               <div>
                 <div class="flex items-center justify-between mb-1.5">
-                  <label for="vault-pass-input" class="text-xs font-extrabold text-slate-700 dark:text-slate-300">
-                    ${isSetup ? 'Nova Senha Mestra' : 'Senha Mestra'}
+                  <label for="auth-pass-input" class="text-xs font-extrabold text-slate-700 dark:text-slate-300">
+                    ${isRegister ? 'Criar Senha (mín. 6 caracteres)' : 'Senha'}
                   </label>
                   <button
                     type="button"
                     onclick="AppActions.toggleVaultShowPass()"
                     class="text-[11px] font-bold text-teal-600 dark:text-teal-400 hover:underline cursor-pointer"
                   >
-                    ${UI.vaultShowPass ? 'Ocultar senha' : 'Mostrar senha'}
+                    ${UI.vaultShowPass ? 'Ocultar' : 'Mostrar'}
                   </button>
                 </div>
-                <div class="relative">
-                  <input
-                    id="vault-pass-input"
-                    type="${UI.vaultShowPass ? 'text' : 'password'}"
-                    required
-                    autofocus
-                    autocomplete="${isSetup ? 'new-password' : 'current-password'}"
-                    placeholder="••••••••••••"
-                    class="w-full px-4 py-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-white text-sm font-bold focus:outline-none focus:ring-2 focus:ring-teal-500"
-                  />
-                </div>
+                <input
+                  id="auth-pass-input"
+                  type="${UI.vaultShowPass ? 'text' : 'password'}"
+                  required
+                  minlength="6"
+                  autocomplete="${isRegister ? 'new-password' : 'current-password'}"
+                  placeholder="••••••••"
+                  class="w-full px-4 py-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-white text-sm font-bold focus:outline-none focus:ring-2 focus:ring-teal-500"
+                />
               </div>
 
-              ${isSetup ? `
+              ${isRegister ? `
                 <div>
-                  <label for="vault-pass-confirm" class="block text-xs font-extrabold text-slate-700 dark:text-slate-300 mb-1.5">
-                    Confirmar Senha Mestra
+                  <label for="auth-pass-confirm" class="block text-xs font-extrabold text-slate-700 dark:text-slate-300 mb-1.5">
+                    Confirmar Senha
                   </label>
                   <input
-                    id="vault-pass-confirm"
+                    id="auth-pass-confirm"
                     type="${UI.vaultShowPass ? 'text' : 'password'}"
                     required
+                    minlength="6"
                     autocomplete="new-password"
-                    placeholder="Repita a Senha Mestra"
+                    placeholder="Repita a senha criada"
                     class="w-full px-4 py-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-white text-sm font-bold focus:outline-none focus:ring-2 focus:ring-teal-500"
                   />
-                </div>
-              ` : ''}
-
-              <div class="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 pt-0.5">
-                <label class="inline-flex items-center gap-2 cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    ${UI.vaultRememberSession ? 'checked' : ''}
-                    onchange="AppActions.toggleVaultRemember(this.checked)"
-                    class="rounded accent-teal-600 w-3.5 h-3.5"
-                  />
-                  <span>Manter desbloqueado nesta guia</span>
-                </label>
-
-                <button
-                  type="button"
-                  onclick="AppActions.toggleVaultUrlConfig()"
-                  class="text-[11px] font-bold text-slate-500 hover:text-teal-600 dark:hover:text-teal-400 cursor-pointer inline-flex items-center gap-1"
-                >
-                  <i data-lucide="cloud-cog" class="w-3.5 h-3.5"></i>
-                  <span>${hasCloudUrl ? 'Nuvem Configurada' : 'Vincular Nuvem'}</span>
-                </button>
-              </div>
-
-              ${UI.vaultShowUrlConfig ? `
-                <div class="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2">
-                  <label class="block text-[11px] font-extrabold text-slate-600 dark:text-slate-300">
-                    URL do Google Apps Script (/exec)
-                  </label>
-                  <input
-                    id="vault-custom-url-input"
-                    type="url"
-                    value="${escapeHTML(UI.runtimeGasUrl)}"
-                    placeholder="https://script.google.com/macros/s/.../exec"
-                    class="w-full px-3 py-2 rounded-lg text-xs font-mono bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
-                  />
-                  <div class="flex items-center justify-between gap-2">
-                    <span class="text-[10px] text-slate-400">Opcional se já embutida no código</span>
-                    <button
-                      type="button"
-                      onclick="AppActions.saveVaultCustomUrl()"
-                      class="px-3 py-1 rounded-lg bg-slate-900 dark:bg-teal-600 text-white text-[11px] font-bold cursor-pointer"
-                    >
-                      Aplicar URL
-                    </button>
-                  </div>
                 </div>
               ` : ''}
 
@@ -6448,19 +6036,15 @@ function doPost(e) {
               >
                 ${
                   UI.vaultBusy
-                    ? `<span class="w-4 h-4 rounded-full border-2 border-white border-t-transparent animate-spin"></span><span>Validando e Descriptografando...</span>`
-                    : `<i data-lucide="unlock" class="w-4 h-4"></i><span>${isSetup ? 'Criar Cofre Criptografado' : 'Desbloquear Carteira'}</span>`
+                    ? `<span class="w-4 h-4 rounded-full border-2 border-white border-t-transparent animate-spin"></span><span>${isRegister ? 'Criando sua conta...' : 'Entrando...'}</span>`
+                    : `<i data-lucide="${isRegister ? 'user-check' : 'arrow-right'}" class="w-4 h-4"></i><span>${isRegister ? 'Criar Conta e Acessar' : 'Entrar no Sistema'}</span>`
                 }
               </button>
             </form>
-
-            <div class="pt-3 border-t border-slate-100 dark:border-slate-800 text-[11px] text-slate-400 dark:text-slate-500 text-center leading-relaxed">
-              Na primeira conexão após atualizar o <code>Code.gs V4</code>, a senha informada criptografa automaticamente sua carteira atual e trava o acesso externo.
-            </div>
           </div>
 
           <div class="max-w-md w-full mx-auto text-center text-[11px] text-slate-400 pb-1">
-            Proteção Zero-Knowledge • Nenhum dado sensível reside no código HTML
+            Sincronização em Nuvem Isolada por Usuário • Firebase Cloud
           </div>
         </div>
       `;
@@ -6473,13 +6057,19 @@ function doPost(e) {
       const root = document.getElementById('app-root');
       if (!root) return;
 
-      // BARREIRA CRIPTOGRÁFICA: Jamais renderiza qualquer dado administrativo se o cofre estiver trancado
-      if (!UI.vaultUnlocked || !activeVaultPassword) {
-        root.innerHTML = renderVaultLockScreenHTML();
+      // BARREIRA DE AUTENTICAÇÃO: Exibe Tela de Login / Cadastro se não estiver autenticado
+      if (UI.authInitializing || !UI.vaultUnlocked || !firestoreUser) {
+        root.innerHTML = renderAuthScreenHTML();
         if (window.lucide && typeof window.lucide.createIcons === 'function') {
           window.lucide.createIcons();
         }
         return;
+      }
+
+      // Garante que usuários comuns jamais fiquem na aba 'cloud'
+      const isAdm = isCurrentUserAdmin();
+      if (!isAdm && UI.activeTab === 'cloud') {
+        UI.activeTab = 'dashboard';
       }
 
       // Preserva a posição de rolagem horizontal do gráfico e da barra de abas antes de atualizar o DOM
@@ -6494,7 +6084,7 @@ function doPost(e) {
         { id: 'schedule', label: 'Cronograma Geral', icon: 'calendar-clock', badge: portfolio.overdueCount || null },
         { id: 'reports', label: 'Relatórios p/ Clientes', icon: 'file-check-2' },
         { id: 'simulator', label: 'Simulador', icon: 'calculator' },
-        { id: 'cloud', label: 'Nuvem e Segurança', icon: 'shield-check' }
+        ...(isAdm ? [{ id: 'cloud', label: 'Nuvem e Segurança', icon: 'shield-check' }] : [])
       ];
 
       let bodyHTML = '';
@@ -6503,7 +6093,8 @@ function doPost(e) {
       else if (UI.activeTab === 'schedule') bodyHTML = renderScheduleTab(portfolio);
       else if (UI.activeTab === 'reports') bodyHTML = renderReportsTab(portfolio);
       else if (UI.activeTab === 'simulator') bodyHTML = renderSimulatorTab();
-      else bodyHTML = renderCloudSecurityTab();
+      else if (isAdm && UI.activeTab === 'cloud') bodyHTML = renderCloudSecurityTab();
+      else bodyHTML = renderDashboardTab(portfolio);
 
       const personContextOptionsHTML = `
         <option value="all" ${UI.contextPersonId === 'all' ? 'selected' : ''}>Visão Geral — Todos (${appState.people.length})</option>
@@ -6519,7 +6110,7 @@ function doPost(e) {
             class="mobile-header-collapsible ${UI.mobileHeaderCollapsed ? 'is-collapsed' : ''}"
           >
             <div class="mobile-header-collapsible-inner">
-            <!-- FAIXA 1: Marca Completa + (Filtro Global no Desktop) + Status Nuvem + (Ações no Desktop) + Tema -->
+            <!-- FAIXA 1: Marca Completa + (Filtro Global no Desktop) + Status Nuvem + Conta + Tema -->
             <div class="max-w-7xl mx-auto px-3 sm:px-6 py-2 lg:py-2.5 flex items-center justify-between gap-2 sm:gap-3 flex-nowrap">
               <!-- Esquerda: Logo + Título/Subtítulo Completos + Seletor Global (Desktop lg+) -->
               <div class="flex items-center gap-2.5 sm:gap-3 min-w-0">
@@ -6541,7 +6132,7 @@ function doPost(e) {
                 </select>
               </div>
 
-              <!-- Direita: Status Nuvem + (+ Pessoa / + Empréstimo no Desktop lg+) + Tema -->
+              <!-- Direita: Status Nuvem + (+ Pessoa / + Empréstimo no Desktop lg+) + Botão Perfil/Conta + Tema + Sair -->
               <div class="flex items-center gap-1.5 sm:gap-2 shrink-0">
                 ${renderCloudStatusPill()}
 
@@ -6555,17 +6146,23 @@ function doPost(e) {
                   <span>+ Empréstimo</span>
                 </button>
 
-                <button type="button" onclick="AppActions.openSecurityModal()" title="Segurança do Cofre & Trocar Senha Mestra" class="hidden sm:inline-flex h-8 w-8 items-center justify-center rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-teal-700 dark:text-teal-300 cursor-pointer shrink-0">
-                  <i data-lucide="key-round" class="w-4 h-4"></i>
+                <button
+                  type="button"
+                  onclick="AppActions.openAccountModal()"
+                  title="Minha Conta (${escapeHTML(UI.currentUsername)})"
+                  class="h-8 px-2.5 inline-flex items-center justify-center gap-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-[11px] sm:text-xs font-extrabold cursor-pointer shrink-0"
+                >
+                  <i data-lucide="${isAdm ? 'shield-check' : 'user'}" class="w-3.5 h-3.5 ${isAdm ? 'text-amber-500' : 'text-teal-600 dark:text-teal-400'} shrink-0"></i>
+                  <span class="max-w-[76px] sm:max-w-[110px] truncate">${escapeHTML(UI.currentUsername)}</span>
                 </button>
 
                 <button type="button" onclick="AppActions.toggleDarkMode()" title="Alternar tema Claro/Escuro" class="h-8 w-8 inline-flex items-center justify-center rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 cursor-pointer shrink-0">
                   <i data-lucide="${UI.darkMode ? 'sun' : 'moon'}" class="w-4 h-4"></i>
                 </button>
 
-                <button type="button" onclick="AppActions.lockVaultNow()" title="Trancar Cofre Agora" class="h-8 px-2.5 inline-flex items-center justify-center gap-1 rounded-xl bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/60 dark:hover:bg-rose-900/60 text-rose-700 dark:text-rose-300 border border-rose-200/80 dark:border-rose-800/70 text-[11px] font-extrabold cursor-pointer shrink-0">
-                  <i data-lucide="lock" class="w-3.5 h-3.5 shrink-0"></i>
-                  <span class="hidden sm:inline">Trancar</span>
+                <button type="button" onclick="AppActions.logoutAccount()" title="Sair da Conta" class="h-8 px-2.5 inline-flex items-center justify-center gap-1 rounded-xl bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/60 dark:hover:bg-rose-900/60 text-rose-700 dark:text-rose-300 border border-rose-200/80 dark:border-rose-800/70 text-[11px] font-extrabold cursor-pointer shrink-0">
+                  <i data-lucide="log-out" class="w-3.5 h-3.5 shrink-0"></i>
+                  <span class="hidden sm:inline">Sair</span>
                 </button>
               </div>
             </div>
@@ -6642,29 +6239,19 @@ function doPost(e) {
     }
 
     // ============================================================================
-    // INICIALIZAÇÃO DO SISTEMA
+    // INICIALIZAÇÃO DO SISTEMA (FIREBASE AUTH + FIRESTORE)
     // ============================================================================
     async function bootstrap() {
       document.documentElement.classList.toggle('dark', UI.darkMode);
-
-      // Define se é primeiro uso local ou desbloqueio de cofre existente
-      const hasLocalVault = Boolean(readRawLocalEncryptedEnvelope() || readLegacyPlaintextLocalFallback());
-      UI.vaultDetectedMode = (UI.runtimeGasUrl || hasLocalVault) ? 'unlock' : 'first_setup';
-
-      // Se a guia atual já estiver autenticada em sessionStorage, restaura a sessão automaticamente
-      let savedSessionPass = '';
-      try {
-        savedSessionPass = sessionStorage.getItem(SESSION_VAULT_PASS_KEY) || '';
-      } catch (ignore) {}
-
-      if (savedSessionPass) {
-        const ok = await unlockVaultWithPassword(savedSessionPass, true, true);
-        if (ok) return;
-      }
-
-      // Caso contrário, permanece 100% trancado na Tela do Cofre
-      UI.vaultUnlocked = false;
       renderApp();
+      try {
+        initFirebaseEngine();
+      } catch (err) {
+        console.error('Erro fatal ao iniciar Firebase:', err);
+        UI.authInitializing = false;
+        UI.vaultError = 'Falha ao inicializar conexão com o Firebase. Verifique sua internet.';
+        renderApp();
+      }
     }
 
     window.addEventListener('load', bootstrap);
