@@ -1144,9 +1144,17 @@ function doPost(e) {
     // Inicializa conexão com o Firebase e escuta sessão em tempo real
     function initFirebaseEngine() {
       if (firebaseApp) return;
-      firebaseApp = initializeApp(FIREBASE_CONFIG);
-      firestoreAuth = getAuth(firebaseApp);
-      firestoreDb = getFirestore(firebaseApp);
+      try {
+        firebaseApp = initializeApp(FIREBASE_CONFIG);
+        firestoreAuth = getAuth(firebaseApp);
+        firestoreDb = getFirestore(firebaseApp);
+      } catch (initErr) {
+        console.error('Erro ao inicializar SDK Firebase:', initErr);
+        UI.authInitializing = false;
+        UI.vaultError = 'Erro ao inicializar o Firebase neste navegador.';
+        renderApp();
+        return;
+      }
 
       onAuthStateChanged(firestoreAuth, async (user) => {
         cleanupFirestoreSubscriptions();
@@ -1333,13 +1341,6 @@ function doPost(e) {
             renderApp();
           }
         );
-      } catch (err) {
-        console.error('Erro ao carregar sessão autenticada:', err);
-        UI.authInitializing = false;
-        UI.vaultBusy = false;
-        UI.vaultError = 'Autenticado, mas houve bloqueio ao acessar o Firestore. Confirme se publicou as Regras do Firestore.';
-        renderApp();
-      }
     }
 
     // Validação da Chave Secreta de Admin diretamente nas Regras do Firestore (system_secrets/admin_key)
@@ -7428,9 +7429,28 @@ function doPost(e) {
     // ============================================================================
     // INICIALIZAÇÃO DO SISTEMA (FIREBASE AUTH + FIRESTORE)
     // ============================================================================
+    let appBootstrapped = false;
+
     async function bootstrap() {
+      if (appBootstrapped) return;
+      appBootstrapped = true;
       document.documentElement.classList.toggle('dark', UI.darkMode);
       renderApp();
+
+      // Guarda-chuva absoluto: se o Auth/Firestore demorar mais de 7s por bloqueio de rede/SDK,
+      // libera a tela de login em vez de prender para sempre na tela de carregamento
+      setTimeout(() => {
+        if (UI.authInitializing) {
+          UI.authInitializing = false;
+          if (!firestoreUser) {
+            UI.vaultUnlocked = false;
+            UI.vaultBusy = false;
+            UI.vaultError = 'Tempo esgotado ao conectar com o Firebase. Verifique sua internet ou tente entrar novamente.';
+          }
+          try { renderApp(); } catch (ignore) {}
+        }
+      }, 7000);
+
       try {
         initFirebaseEngine();
       } catch (err) {
@@ -7441,7 +7461,12 @@ function doPost(e) {
       }
     }
 
-    window.addEventListener('load', bootstrap);
+    if (document.readyState === 'complete' || document.readyState === 'interactive') {
+      bootstrap();
+    } else {
+      window.addEventListener('DOMContentLoaded', bootstrap);
+      window.addEventListener('load', bootstrap);
+    }
   </script>
 </body>
 </html>
