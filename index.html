@@ -38,6 +38,42 @@
     ::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.45); border-radius: 9999px; }
     ::-webkit-scrollbar-thumb:hover { background: rgba(100, 116, 139, 0.7); }
 
+    /* Evita que o Scroll Anchoring do navegador mobile brigue com a transição de altura do cabeçalho sticky */
+    html, body { overflow-anchor: none; }
+
+    /* Recolhimento suave e sem glitch/piscadas no mobile (Grid 1fr -> 0fr com camada GPU pré-promovida) */
+    #app-main-header {
+      transform: translateZ(0);
+      -webkit-backface-visibility: hidden;
+      backface-visibility: hidden;
+    }
+    .mobile-header-collapsible {
+      display: grid;
+      grid-template-rows: 1fr;
+      transition: grid-template-rows 240ms cubic-bezier(0.22, 1, 0.36, 1);
+      will-change: grid-template-rows;
+    }
+    .mobile-header-collapsible > .mobile-header-collapsible-inner {
+      overflow: hidden;
+      min-height: 0;
+      opacity: 1;
+      transform: translate3d(0, 0, 0);
+      -webkit-backface-visibility: hidden;
+      backface-visibility: hidden;
+      transition: opacity 180ms ease-out, transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+      will-change: opacity, transform;
+    }
+    @media (max-width: 1023px) {
+      .mobile-header-collapsible.is-collapsed {
+        grid-template-rows: 0fr;
+        pointer-events: none;
+      }
+      .mobile-header-collapsible.is-collapsed > .mobile-header-collapsible-inner {
+        opacity: 0;
+        transform: translate3d(0, -6px, 0);
+      }
+    }
+
     /* ======================================================================
        REGRAS DE IMPRESSÃO / PDF A4 EXCLUSIVAS PARA O EXTRATO DO CLIENTE
        Oculta toda a interface administrativa, menus e outros clientes
@@ -417,54 +453,103 @@ function doPost(e) {
     let firestoreDocRef = null;
     let isSavingInProgress = false;
     let pendingSaveQueue = null;
-    let lastMobileScrollY = 0;
-    let mobileScrollTicking = false;
-
-    function updateMobileHeaderOnScroll() {
-      // Aplica apenas no layout mobile/tablet (< 1024px)
-      if (window.innerWidth >= 1024) {
-        if (UI.mobileHeaderCollapsed) {
-          UI.mobileHeaderCollapsed = false;
-          applyMobileHeaderCollapseDOM(false);
-        }
-        lastMobileScrollY = Math.max(0, window.scrollY || 0);
-        return;
-      }
-
-      const currentY = Math.max(0, window.scrollY || window.pageYOffset || 0);
-      const deltaY = currentY - lastMobileScrollY;
-
-      // No topo da página, sempre exibe as duas primeiras linhas completas
-      if (currentY <= 24) {
-        if (UI.mobileHeaderCollapsed) {
-          UI.mobileHeaderCollapsed = false;
-          applyMobileHeaderCollapseDOM(false);
-        }
-        lastMobileScrollY = currentY;
-        return;
-      }
-
-      // Rolando para baixo com deslocamento significativo: recolhe as 2 primeiras linhas, mantendo as abas visíveis
-      if (deltaY > 10 && currentY > 72 && !UI.mobileHeaderCollapsed) {
-        UI.mobileHeaderCollapsed = true;
-        applyMobileHeaderCollapseDOM(true);
-      } else if (deltaY < -8 && UI.mobileHeaderCollapsed) {
-        // Rolando para cima: reexibe as 2 primeiras linhas
-        UI.mobileHeaderCollapsed = false;
-        applyMobileHeaderCollapseDOM(false);
-      }
-
-      lastMobileScrollY = currentY;
+    function getCurrentScrollY() {
+      return Math.max(
+        0,
+        window.scrollY ||
+          window.pageYOffset ||
+          (document.documentElement ? document.documentElement.scrollTop : 0) ||
+          (document.body ? document.body.scrollTop : 0) ||
+          0
+      );
     }
+
+    let lastMobileScrollY = getCurrentScrollY();
+    let minScrollYWhileOpen = lastMobileScrollY;
+    let maxScrollYWhileCollapsed = lastMobileScrollY;
+    let mobileHeaderLockUntil = 0;
+    let mobileScrollTicking = false;
 
     function applyMobileHeaderCollapseDOM(collapsed) {
       const topRows = document.getElementById('mobile-collapsible-top-rows');
       if (!topRows) return;
-      topRows.classList.toggle('max-h-0', collapsed);
-      topRows.classList.toggle('opacity-0', collapsed);
-      topRows.classList.toggle('pointer-events-none', collapsed);
-      topRows.classList.toggle('max-h-32', !collapsed);
-      topRows.classList.toggle('opacity-100', !collapsed);
+      topRows.classList.toggle('is-collapsed', collapsed);
+    }
+
+    function setMobileHeaderCollapsed(nextCollapsed, currentY = getCurrentScrollY()) {
+      if (UI.mobileHeaderCollapsed === nextCollapsed) return;
+      UI.mobileHeaderCollapsed = nextCollapsed;
+      minScrollYWhileOpen = currentY;
+      maxScrollYWhileCollapsed = currentY;
+      // Bloqueia oscilações involuntárias de scroll durante os 260ms da animação CSS
+      mobileHeaderLockUntil = performance.now() + 260;
+      applyMobileHeaderCollapseDOM(nextCollapsed);
+    }
+
+    function updateMobileHeaderOnScroll() {
+      const currentY = getCurrentScrollY();
+
+      // Aplica apenas no layout mobile/tablet (< 1024px)
+      if (window.innerWidth >= 1024) {
+        if (UI.mobileHeaderCollapsed) {
+          setMobileHeaderCollapsed(false, currentY);
+        }
+        lastMobileScrollY = currentY;
+        minScrollYWhileOpen = currentY;
+        maxScrollYWhileCollapsed = currentY;
+        return;
+      }
+
+      const now = performance.now();
+      const stepDelta = currentY - lastMobileScrollY;
+      lastMobileScrollY = currentY;
+
+      // Durante a transição de altura do header, apenas sincroniza as referências para evitar efeito sanfona/piscada
+      if (now < mobileHeaderLockUntil) {
+        minScrollYWhileOpen = currentY;
+        maxScrollYWhileCollapsed = currentY;
+        return;
+      }
+
+      // No topo da página, sempre exibe as duas primeiras linhas completas
+      if (currentY <= 12) {
+        if (UI.mobileHeaderCollapsed) {
+          setMobileHeaderCollapsed(false, currentY);
+        } else {
+          minScrollYWhileOpen = currentY;
+        }
+        return;
+      }
+
+      const docEl = document.documentElement;
+      const maxScroll = Math.max(0, (docEl ? docEl.scrollHeight : 0) - window.innerHeight);
+
+      // Ignora o repique elástico (overscroll bounce) ao bater no final da página no iOS/Android
+      if (maxScroll > 0 && currentY >= maxScroll - 4 && stepDelta < 0) {
+        return;
+      }
+
+      if (!UI.mobileHeaderCollapsed) {
+        // Rastreia o menor Y (ponto mais alto) atingido enquanto aberto
+        if (currentY < minScrollYWhileOpen) {
+          minScrollYWhileOpen = currentY;
+        }
+        const downDistance = currentY - minScrollYWhileOpen;
+        // Recolhe suavemente independentemente da velocidade (lenta ou rápida) ao acumular 16px de descida
+        if (downDistance >= 16 && currentY > 40 && maxScroll > 120) {
+          setMobileHeaderCollapsed(true, currentY);
+        }
+      } else {
+        // Rastreia o maior Y (ponto mais baixo) atingido enquanto recolhido
+        if (currentY > maxScrollYWhileCollapsed) {
+          maxScrollYWhileCollapsed = currentY;
+        }
+        const upDistance = maxScrollYWhileCollapsed - currentY;
+        // Reexibe suavemente independentemente da velocidade ao acumular 16px de subida
+        if (upDistance >= 16) {
+          setMobileHeaderCollapsed(false, currentY);
+        }
+      }
     }
 
     window.addEventListener('scroll', () => {
@@ -5563,16 +5648,13 @@ function doPost(e) {
 
       root.innerHTML = `
         <!-- TOPO FIXO RESPONSIVO COM RECOLHIMENTO DINÂMICO NO MOBILE -->
-        <header id="app-main-header" class="sticky top-0 z-30 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-slate-200/80 dark:border-slate-800">
-          <!-- FAIXAS 1 E 2 (RECOLHEM AO ROLAR PARA BAIXO NO MOBILE E REAPARECEM AO ROLAR PARA CIMA) -->
+        <header id="app-main-header" class="sticky top-0 z-30 bg-white/[0.98] dark:bg-slate-900/[0.98] lg:bg-white/95 lg:dark:bg-slate-900/95 lg:backdrop-blur-md border-b border-slate-200/80 dark:border-slate-800">
+          <!-- FAIXAS 1 E 2 (RECOLHEM SUAVEMENTE EM QUALQUER VELOCIDADE AO ROLAR PARA BAIXO NO MOBILE) -->
           <div
             id="mobile-collapsible-top-rows"
-            class="overflow-hidden transition-all duration-200 ease-out ${
-              UI.mobileHeaderCollapsed
-                ? 'max-h-0 opacity-0 pointer-events-none lg:max-h-32 lg:opacity-100 lg:pointer-events-auto'
-                : 'max-h-32 opacity-100'
-            }"
+            class="mobile-header-collapsible ${UI.mobileHeaderCollapsed ? 'is-collapsed' : ''}"
           >
+            <div class="mobile-header-collapsible-inner">
             <!-- FAIXA 1: Marca Completa + (Filtro Global no Desktop) + Status Nuvem + (Ações no Desktop) + Tema -->
             <div class="max-w-7xl mx-auto px-3 sm:px-6 py-2 lg:py-2.5 flex items-center justify-between gap-2 sm:gap-3 flex-nowrap">
               <!-- Esquerda: Logo + Título/Subtítulo Completos + Seletor Global (Desktop lg+) -->
@@ -5634,6 +5716,7 @@ function doPost(e) {
                 <i data-lucide="plus" class="w-3.5 h-3.5 shrink-0"></i>
                 <span>Empréstimo</span>
               </button>
+            </div>
             </div>
           </div>
 
