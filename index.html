@@ -1023,8 +1023,31 @@ function doPost(e) {
       });
     }, { passive: true });
 
+    function updateNavTabsScrollArrows() {
+      const scroller = document.getElementById('top-nav-tabs-scroll');
+      const leftBtn = document.getElementById('nav-tabs-scroll-left');
+      const rightBtn = document.getElementById('nav-tabs-scroll-right');
+      if (!scroller || !leftBtn || !rightBtn) return;
+
+      const maxScrollLeft = Math.max(0, scroller.scrollWidth - scroller.clientWidth);
+      const hasOverflow = maxScrollLeft > 4;
+      const canLeft = hasOverflow && scroller.scrollLeft > 4;
+      const canRight = hasOverflow && scroller.scrollLeft < maxScrollLeft - 4;
+
+      leftBtn.classList.toggle('lg:inline-flex', hasOverflow);
+      rightBtn.classList.toggle('lg:inline-flex', hasOverflow);
+
+      leftBtn.disabled = !canLeft;
+      rightBtn.disabled = !canRight;
+      leftBtn.classList.toggle('opacity-30', !canLeft);
+      leftBtn.classList.toggle('pointer-events-none', !canLeft);
+      rightBtn.classList.toggle('opacity-30', !canRight);
+      rightBtn.classList.toggle('pointer-events-none', !canRight);
+    }
+
     window.addEventListener('resize', () => {
       updateMobileHeaderOnScroll();
+      updateNavTabsScrollArrows();
     }, { passive: true });
 
     window.addEventListener('beforeunload', (e) => {
@@ -4353,17 +4376,39 @@ function doPost(e) {
           const activeBtn = document.querySelector(`[data-nav-tab="${tab}"]`);
           const scroller = document.getElementById('top-nav-tabs-scroll');
           if (activeBtn && scroller) {
-            const btnLeft = activeBtn.offsetLeft;
-            const btnRight = btnLeft + activeBtn.offsetWidth;
-            const viewLeft = scroller.scrollLeft;
-            const viewRight = viewLeft + scroller.clientWidth;
-            if (btnLeft < viewLeft + 12) {
-              scroller.scrollTo({ left: Math.max(0, btnLeft - 16), behavior: 'smooth' });
-            } else if (btnRight > viewRight - 12) {
-              scroller.scrollTo({ left: btnRight - scroller.clientWidth + 16, behavior: 'smooth' });
-            }
+            const targetCenter = activeBtn.offsetLeft - (scroller.clientWidth / 2) + (activeBtn.offsetWidth / 2);
+            const maxLeft = Math.max(0, scroller.scrollWidth - scroller.clientWidth);
+            scroller.scrollTo({ left: Math.max(0, Math.min(maxLeft, targetCenter)), behavior: 'smooth' });
+            setTimeout(updateNavTabsScrollArrows, 220);
           }
+          updateNavTabsScrollArrows();
         });
+      },
+
+      scrollNavTabs(direction = 1) {
+        const scroller = document.getElementById('top-nav-tabs-scroll');
+        if (!scroller) return;
+        const stepPx = Math.max(220, Math.round(scroller.clientWidth * 0.55));
+        const maxLeft = Math.max(0, scroller.scrollWidth - scroller.clientWidth);
+        const nextLeft = Math.max(0, Math.min(maxLeft, scroller.scrollLeft + (Number(direction) >= 0 ? stepPx : -stepPx)));
+        scroller.scrollTo({ left: nextLeft, behavior: 'smooth' });
+        setTimeout(updateNavTabsScrollArrows, 240);
+      },
+
+      onNavTabsWheel(event) {
+        const scroller = document.getElementById('top-nav-tabs-scroll');
+        if (!scroller) return;
+        const maxLeft = scroller.scrollWidth - scroller.clientWidth;
+        if (maxLeft <= 4) return;
+        if (Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
+          event.preventDefault();
+          scroller.scrollLeft += event.deltaY;
+          updateNavTabsScrollArrows();
+        }
+      },
+
+      onNavTabsScroll() {
+        updateNavTabsScrollArrows();
       },
 
       setPortfolioMode(mode) {
@@ -7953,7 +7998,7 @@ function doPost(e) {
                 </div>
               </div>
             ` : `
-              <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+              <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-4">
                 ${visiblePeopleCards.map((p) => {
                   const th = COLOR_THEMES[p.color] || (isPay ? COLOR_THEMES.indigo : COLOR_THEMES.teal);
                   return `
@@ -8420,7 +8465,7 @@ function doPost(e) {
                       </div>
 
                       <!-- Grade de Parcelas do Contrato -->
-                      <div class="p-4 sm:p-5 grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-2.5">
+                      <div class="p-4 sm:p-5 grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-5 2xl:grid-cols-6 gap-2.5">
                         ${loan.installments.map((inst) => `
                           <div class="p-3 rounded-xl border transition-all flex flex-col justify-between ${
                             inst.paid
@@ -9839,7 +9884,7 @@ function doPost(e) {
             </div>
           </div>
 
-          <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 tabular-nums">
+          <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-4 tabular-nums">
             ${ov.accounts.map((acc) => {
               const th = COLOR_THEMES[acc.color] || COLOR_THEMES.teal;
               return `
@@ -10070,7 +10115,7 @@ function doPost(e) {
               </div>
             </div>
 
-            <div class="grid grid-cols-1 md:grid-cols-2 gap-4 tabular-nums">
+            <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 tabular-nums">
               ${ov.budgetTabCategoryRows.map((row) => {
                 const th = COLOR_THEMES[row.color] || COLOR_THEMES.teal;
                 const barCls = row.overBudget ? 'bg-rose-500' : row.nearLimit ? 'bg-amber-500' : 'bg-teal-500';
@@ -10166,7 +10211,7 @@ function doPost(e) {
             ${list.length === 0 ? `
               <p class="text-xs text-slate-500 py-4 text-center">Nenhuma categoria cadastrada nesta natureza.</p>
             ` : `
-              <div class="space-y-2.5">
+              <div class="grid grid-cols-1 2xl:grid-cols-2 gap-2.5">
                 ${list.map((c) => {
                   const th = COLOR_THEMES[c.color] || COLOR_THEMES.teal;
                   const count = ov.txCountByCat.get(c.id) || 0;
@@ -12682,7 +12727,7 @@ function doPost(e) {
               </div>
 
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-                <div class="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700 space-y-1.5">
+                <div class="p-3 sm:p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700 space-y-1.5">
                   <strong class="text-sm font-extrabold text-teal-700 dark:text-teal-300 flex items-center gap-1.5">
                     <i data-lucide="users" class="w-4 h-4"></i> Carteira de Clientes (A Receber)
                   </strong>
@@ -12691,7 +12736,7 @@ function doPost(e) {
                   </p>
                 </div>
 
-                <div class="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700 space-y-1.5">
+                <div class="p-3 sm:p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700 space-y-1.5">
                   <strong class="text-sm font-extrabold text-indigo-700 dark:text-indigo-300 flex items-center gap-1.5">
                     <i data-lucide="landmark" class="w-4 h-4"></i> Meus Bancos (A Pagar)
                   </strong>
@@ -12700,7 +12745,7 @@ function doPost(e) {
                   </p>
                 </div>
 
-                <div class="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700 space-y-1.5">
+                <div class="p-3 sm:p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700 space-y-1.5">
                   <strong class="text-sm font-extrabold text-slate-900 dark:text-white flex items-center gap-1.5">
                     <i data-lucide="calculator" class="w-4 h-4 text-teal-600"></i> Simulador Price Bidirecional
                   </strong>
@@ -12709,7 +12754,7 @@ function doPost(e) {
                   </p>
                 </div>
 
-                <div class="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700 space-y-1.5">
+                <div class="p-3 sm:p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700 space-y-1.5">
                   <strong class="text-sm font-extrabold text-slate-900 dark:text-white flex items-center gap-1.5">
                     <i data-lucide="printer" class="w-4 h-4 text-emerald-600"></i> Extratos Neutros PDF A4 & WhatsApp
                   </strong>
@@ -12735,7 +12780,7 @@ function doPost(e) {
               </div>
 
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-                <div class="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700 space-y-1.5">
+                <div class="p-3 sm:p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700 space-y-1.5">
                   <strong class="text-sm font-extrabold text-emerald-700 dark:text-emerald-300 flex items-center gap-1.5">
                     <i data-lucide="pie-chart" class="w-4 h-4"></i> Dashboards Customizáveis
                   </strong>
@@ -12744,7 +12789,7 @@ function doPost(e) {
                   </p>
                 </div>
 
-                <div class="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700 space-y-1.5">
+                <div class="p-3 sm:p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700 space-y-1.5">
                   <strong class="text-sm font-extrabold text-teal-700 dark:text-teal-300 flex items-center gap-1.5">
                     <i data-lucide="upload-cloud" class="w-4 h-4"></i> Lançamentos & Importação OFX
                   </strong>
@@ -12753,7 +12798,7 @@ function doPost(e) {
                   </p>
                 </div>
 
-                <div class="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700 space-y-1.5">
+                <div class="p-3 sm:p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700 space-y-1.5">
                   <strong class="text-sm font-extrabold text-amber-700 dark:text-amber-300 flex items-center gap-1.5">
                     <i data-lucide="landmark" class="w-4 h-4"></i> Saldo Inicial Datado & "Fora do Orçamento"
                   </strong>
@@ -12762,7 +12807,7 @@ function doPost(e) {
                   </p>
                 </div>
 
-                <div class="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700 space-y-1.5">
+                <div class="p-3 sm:p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700 space-y-1.5">
                   <strong class="text-sm font-extrabold text-indigo-700 dark:text-indigo-300 flex items-center gap-1.5">
                     <i data-lucide="calendar-clock" class="w-4 h-4"></i> Orçamento, Gastos Fixos & Relatórios
                   </strong>
@@ -12855,20 +12900,22 @@ function doPost(e) {
         }
 
         html += `
-          <div class="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-950/75 backdrop-blur-xs overflow-y-auto">
-            <div class="bg-white dark:bg-slate-900 rounded-3xl max-w-2xl w-full border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden my-4">
-              <!-- Navegação Superior em Abas / Etapas -->
-              <div class="px-5 sm:px-6 pt-5 pb-3 border-b border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/80 space-y-3">
+          <div class="fixed inset-0 z-50 flex items-center justify-center p-2.5 sm:p-4 bg-slate-950/75 backdrop-blur-xs overflow-hidden">
+            <div class="bg-white dark:bg-slate-900 rounded-2xl sm:rounded-3xl max-w-2xl w-full max-h-[90dvh] sm:max-h-[86vh] flex flex-col border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden">
+              <!-- Navegação Superior em Abas / Etapas (shrink-0 p/ nunca comprimir) -->
+              <div class="shrink-0 px-3.5 sm:px-6 pt-3.5 sm:pt-5 pb-2.5 sm:pb-3 border-b border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/80 space-y-2.5">
                 <div class="flex items-center justify-between gap-2">
-                  <span class="text-[11px] font-extrabold uppercase tracking-wider text-teal-600 dark:text-teal-400">
-                    Apresentação Interativa • Etapa ${step + 1} de 4
+                  <span class="text-[11px] font-extrabold uppercase tracking-wider text-teal-600 dark:text-teal-400 whitespace-nowrap">
+                    <span class="sm:hidden">Etapa ${step + 1}/4</span>
+                    <span class="hidden sm:inline">Apresentação Interativa • Etapa ${step + 1} de 4</span>
                   </span>
                   <button
                     type="button"
                     onclick="AppActions.finishWelcomeTour(true)"
-                    class="text-xs font-bold text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                    class="text-xs font-extrabold text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer whitespace-nowrap px-1.5 py-0.5 rounded-lg"
                   >
-                    Pular apresentação ✕
+                    <span class="sm:hidden">Pular ✕</span>
+                    <span class="hidden sm:inline">Pular apresentação ✕</span>
                   </button>
                 </div>
 
@@ -12880,7 +12927,7 @@ function doPost(e) {
                       <button
                         type="button"
                         onclick="AppActions.setWelcomeStep(${s.idx})"
-                        class="px-2.5 py-2 rounded-xl text-[11px] font-extrabold inline-flex items-center justify-center gap-1.5 transition-all cursor-pointer border ${
+                        class="px-2 sm:px-2.5 py-1.5 sm:py-2 rounded-xl text-[11px] font-extrabold inline-flex items-center justify-center gap-1 sm:gap-1.5 transition-all cursor-pointer border ${
                           isAct
                             ? 'bg-slate-900 text-white border-slate-900 dark:bg-teal-600 dark:border-teal-500 shadow-2xs'
                             : isDone
@@ -12896,42 +12943,41 @@ function doPost(e) {
                 </div>
               </div>
 
-              <!-- Corpo da Etapa Atual -->
-              <div class="p-5 sm:p-6 max-h-[68vh] overflow-y-auto">
+              <!-- Corpo da Etapa Atual (flex-1 min-h-0 rola internamente sem empurrar o rodapé para fora da tela!) -->
+              <div class="flex-1 min-h-0 p-3.5 sm:p-6 overflow-y-auto">
                 ${stepContentHTML}
               </div>
 
-              <!-- Rodapé de Navegação entre Etapas -->
-              <div class="px-5 sm:px-6 py-4 border-t border-slate-100 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900 flex flex-wrap items-center justify-between gap-3">
-                <div class="flex flex-wrap items-center gap-3">
+              <!-- Rodapé Fixo na Base do Modal (shrink-0, botões sempre 100% visíveis no celular e desktop) -->
+              <div class="shrink-0 px-3.5 sm:px-6 py-3 sm:py-4 border-t border-slate-100 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-900 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
+                ${step < 3 ? `
+                  <label class="inline-flex items-center gap-2 text-[11px] font-semibold text-slate-500 dark:text-slate-400 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      ${UI.welcomeDontShowAgain ? 'checked' : ''}
+                      onchange="AppActions.toggleWelcomeDontShowAgain(this.checked)"
+                      class="w-3.5 h-3.5 rounded accent-teal-600 cursor-pointer shrink-0"
+                    />
+                    <span>Não mostrar novamente</span>
+                  </label>
+                ` : `<div class="hidden sm:block"></div>`}
+
+                <div class="flex items-center justify-between sm:justify-end gap-2 w-full sm:w-auto">
                   ${step > 0 ? `
                     <button
                       type="button"
                       onclick="AppActions.setWelcomeStep(${step - 1})"
-                      class="px-4 py-2.5 rounded-xl text-xs font-extrabold bg-slate-200/70 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 cursor-pointer"
+                      class="px-3.5 sm:px-4 py-2.5 rounded-xl text-xs font-extrabold bg-slate-200/80 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 cursor-pointer whitespace-nowrap"
                     >
                       ← Anterior
                     </button>
-                  ` : ''}
-                  ${step < 3 ? `
-                    <label class="inline-flex items-center gap-2 text-[11px] font-semibold text-slate-500 dark:text-slate-400 cursor-pointer select-none">
-                      <input
-                        type="checkbox"
-                        ${UI.welcomeDontShowAgain ? 'checked' : ''}
-                        onchange="AppActions.toggleWelcomeDontShowAgain(this.checked)"
-                        class="w-3.5 h-3.5 rounded accent-teal-600 cursor-pointer"
-                      />
-                      <span>Não mostrar novamente</span>
-                    </label>
-                  ` : ''}
-                </div>
+                  ` : `<div></div>`}
 
-                <div class="flex items-center gap-2">
                   ${step < 3 ? `
                     <button
                       type="button"
                       onclick="AppActions.setWelcomeStep(${step + 1})"
-                      class="px-5 py-2.5 rounded-xl text-xs font-extrabold bg-teal-600 hover:bg-teal-500 text-white shadow-sm cursor-pointer"
+                      class="flex-1 sm:flex-initial px-5 py-2.5 rounded-xl text-xs font-extrabold bg-teal-600 hover:bg-teal-500 text-white shadow-sm cursor-pointer text-center whitespace-nowrap"
                     >
                       Próxima Etapa →
                     </button>
@@ -12940,13 +12986,13 @@ function doPost(e) {
                       type="button"
                       ${UI.welcomeBusy ? 'disabled' : ''}
                       onclick="AppActions.finishWelcomeTour(false)"
-                      class="px-6 py-2.5 rounded-xl text-xs sm:text-sm font-extrabold ${
+                      class="flex-1 sm:flex-initial px-4 sm:px-6 py-2.5 rounded-xl text-xs sm:text-sm font-extrabold ${
                         selMod === 'finance'
                           ? 'bg-emerald-600 hover:bg-emerald-500'
                           : 'bg-teal-600 hover:bg-teal-500'
-                      } text-white shadow-md cursor-pointer disabled:opacity-50"
+                      } text-white shadow-md cursor-pointer disabled:opacity-50 text-center whitespace-nowrap"
                     >
-                      ${UI.welcomeBusy ? 'Abrindo...' : `Começar em ${selMod === 'finance' ? 'Controle Financeiro' : 'Empréstimos'} →`}
+                      ${UI.welcomeBusy ? 'Abrindo...' : `Começar em ${selMod === 'finance' ? 'Financeiro' : 'Empréstimos'} →`}
                     </button>
                   `}
                 </div>
@@ -13290,7 +13336,7 @@ function doPost(e) {
           >
             <div class="mobile-header-collapsible-inner">
               <!-- FAIXA 1 -->
-              <div class="max-w-7xl mx-auto px-3 sm:px-6 py-2.5 flex items-center justify-between gap-2.5 flex-nowrap">
+              <div class="w-full max-w-[1760px] mx-auto px-3 sm:px-6 xl:px-8 py-2.5 flex items-center justify-between gap-2.5 flex-nowrap">
                 <!-- Esquerda: Emblema Vetorial + Nome AgiControl (shrink-0 p/ jamais cortar!) + Seletor de Módulo Desktop -->
                 <div class="flex items-center gap-3 shrink-0">
                   <div class="flex items-center gap-2.5 shrink-0">
@@ -13416,7 +13462,7 @@ function doPost(e) {
               </div>
 
               <!-- FAIXA 2 (SOMENTE MOBILE/TABLET < lg): Seletor Empréstimos ⇄ Financeiro + Controles Contextuais -->
-              <div class="max-w-7xl mx-auto px-3 sm:px-6 pb-2 flex lg:hidden items-center gap-1.5 flex-nowrap">
+              <div class="w-full max-w-[1760px] mx-auto px-3 sm:px-6 pb-2 flex lg:hidden items-center gap-1.5 flex-nowrap">
                 <div class="inline-flex items-center p-0.5 rounded-xl bg-slate-200/80 dark:bg-slate-800 border border-slate-300/70 dark:border-slate-700 shrink-0">
                   <button
                     type="button"
@@ -13481,38 +13527,64 @@ function doPost(e) {
             </div>
           </div>
 
-          <!-- FAIXA 3: BARRA DE ABAS SEMPRE VISÍVEL + CONTEXTO DO MÓDULO NO DESKTOP (SEM APERTOS NA FAIXA 1!) -->
-          <div class="max-w-7xl mx-auto px-2 sm:px-6 flex items-center justify-between gap-3 border-t border-slate-100 dark:border-slate-800/80">
-            <div id="top-nav-tabs-scroll" style="-webkit-overflow-scrolling: touch;" class="touch-scroll-x no-scrollbar flex-1 min-w-0 flex items-center gap-1 overflow-x-auto">
-              ${navTabs.map((t) => {
-                const active = UI.activeTab === t.id;
-                return `
-                  <button
-                    type="button"
-                    data-nav-tab="${t.id}"
-                    onclick="AppActions.setTab('${t.id}')"
-                    class="shrink-0 inline-flex items-center gap-1.5 sm:gap-2 px-3 sm:px-3.5 py-2 sm:py-2.5 text-[11px] sm:text-xs font-extrabold border-b-2 whitespace-nowrap transition-all cursor-pointer ${
-                      active
-                        ? activeTabBorderCls
-                        : 'border-transparent text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
-                    }"
-                  >
-                    <i data-lucide="${t.icon}" class="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0"></i>
-                    <span>${t.label}</span>
-                    ${t.badge ? `<span class="px-1.5 py-0.5 rounded-full bg-rose-500 text-white text-[10px] leading-none">${t.badge}</span>` : ''}
-                  </button>
-                `;
-              }).join('')}
+          <!-- FAIXA 3: BARRA DE ABAS COM SETAS (◀ / ▶) NO DESKTOP + CONTEXTO COMPACTO SEM CORTES -->
+          <div class="w-full max-w-[1760px] mx-auto px-2 sm:px-6 xl:px-8 flex items-center justify-between gap-2 border-t border-slate-100 dark:border-slate-800/80">
+            <div class="flex-1 min-w-0 flex items-center gap-1">
+              <button
+                id="nav-tabs-scroll-left"
+                type="button"
+                onclick="AppActions.scrollNavTabs(-1)"
+                title="Rolar abas para o início (esquerda)"
+                aria-label="Rolar abas para a esquerda"
+                class="hidden items-center justify-center w-7 h-7 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-200/80 dark:border-slate-700 text-xs font-extrabold shrink-0 cursor-pointer transition-opacity"
+              >◀</button>
+
+              <div
+                id="top-nav-tabs-scroll"
+                onscroll="AppActions.onNavTabsScroll()"
+                onwheel="AppActions.onNavTabsWheel(event)"
+                style="-webkit-overflow-scrolling: touch;"
+                class="touch-scroll-x no-scrollbar flex-1 min-w-0 flex items-center gap-0.5 xl:gap-1 overflow-x-auto scroll-smooth"
+              >
+                ${navTabs.map((t) => {
+                  const active = UI.activeTab === t.id;
+                  return `
+                    <button
+                      type="button"
+                      data-nav-tab="${t.id}"
+                      onclick="AppActions.setTab('${t.id}')"
+                      class="shrink-0 inline-flex items-center gap-1.5 px-2.5 xl:px-3.5 py-2 sm:py-2.5 text-[11px] sm:text-xs font-extrabold border-b-2 whitespace-nowrap transition-all cursor-pointer ${
+                        active
+                          ? activeTabBorderCls
+                          : 'border-transparent text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
+                      }"
+                    >
+                      <i data-lucide="${t.icon}" class="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0"></i>
+                      <span>${t.label}</span>
+                      ${t.badge ? `<span class="px-1.5 py-0.5 rounded-full bg-rose-500 text-white text-[10px] leading-none">${t.badge}</span>` : ''}
+                    </button>
+                  `;
+                }).join('')}
+              </div>
+
+              <button
+                id="nav-tabs-scroll-right"
+                type="button"
+                onclick="AppActions.scrollNavTabs(1)"
+                title="Rolar abas para o final (direita)"
+                aria-label="Rolar abas para a direita"
+                class="hidden items-center justify-center w-7 h-7 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-200/80 dark:border-slate-700 text-xs font-extrabold shrink-0 cursor-pointer transition-opacity"
+              >▶</button>
             </div>
 
             ${!isFin ? `
-              <!-- Controles de Contexto do Módulo Empréstimos no Desktop (lg+) -->
-              <div class="hidden lg:flex items-center gap-2 py-1.5 pl-3 border-l border-slate-200/80 dark:border-slate-800 shrink-0">
+              <!-- Controles de Contexto Enxutos do Módulo Empréstimos no Desktop (lg+) -->
+              <div class="hidden lg:flex items-center gap-1.5 py-1.5 pl-2.5 border-l border-slate-200/80 dark:border-slate-800 shrink-0">
                 <div class="inline-flex items-center p-0.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 shrink-0">
                   <button
                     type="button"
                     onclick="AppActions.setPortfolioMode('receivables')"
-                    class="px-2.5 py-1 rounded-lg text-[11px] font-extrabold inline-flex items-center gap-1 transition-all cursor-pointer whitespace-nowrap ${
+                    class="px-2 py-1 rounded-lg text-[11px] font-extrabold inline-flex items-center gap-1 transition-all cursor-pointer whitespace-nowrap ${
                       !isPay
                         ? 'bg-white dark:bg-slate-900 text-teal-700 dark:text-teal-300 shadow-2xs'
                         : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
@@ -13524,7 +13596,7 @@ function doPost(e) {
                   <button
                     type="button"
                     onclick="AppActions.setPortfolioMode('payables')"
-                    class="px-2.5 py-1 rounded-lg text-[11px] font-extrabold inline-flex items-center gap-1 transition-all cursor-pointer whitespace-nowrap ${
+                    class="px-2 py-1 rounded-lg text-[11px] font-extrabold inline-flex items-center gap-1 transition-all cursor-pointer whitespace-nowrap ${
                       isPay
                         ? 'bg-white dark:bg-slate-900 text-indigo-700 dark:text-indigo-300 shadow-2xs'
                         : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
@@ -13538,7 +13610,7 @@ function doPost(e) {
                 <select
                   onchange="AppActions.setContextPerson(this.value)"
                   title="Filtrar visão por cliente ou banco"
-                  class="w-44 xl:w-52 h-7 px-2.5 rounded-xl text-[11px] font-extrabold bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-100 truncate focus:outline-none focus:ring-2 focus:ring-teal-500 cursor-pointer"
+                  class="w-36 xl:w-48 h-7 px-2 rounded-xl text-[11px] font-extrabold bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-100 truncate focus:outline-none focus:ring-2 focus:ring-teal-500 cursor-pointer"
                 >
                   ${entityContextOptionsHTML}
                 </select>
@@ -13548,7 +13620,7 @@ function doPost(e) {
         </header>
 
         <!-- CONTEÚDO PRINCIPAL -->
-        <main class="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 py-4 sm:py-6 pb-10 space-y-5">
+        <main class="flex-1 w-full max-w-[1760px] mx-auto px-3 sm:px-6 xl:px-8 py-4 sm:py-6 pb-10 space-y-5">
           ${UI.userPasswordNotice ? `
             <div class="p-4 sm:p-5 rounded-2xl bg-amber-50 dark:bg-amber-950/45 border border-amber-300 dark:border-amber-800 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div class="flex items-start gap-3">
@@ -13607,6 +13679,7 @@ function doPost(e) {
       if (nextTabsScroll && prevTabsScroll > 0) {
         nextTabsScroll.scrollLeft = prevTabsScroll;
       }
+      requestAnimationFrame(updateNavTabsScrollArrows);
     }
 
     // ============================================================================
