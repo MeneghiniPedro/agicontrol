@@ -370,7 +370,7 @@ function doPost(e) {
 
     const UI = {
       darkMode: window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches,
-      activeTab: 'dashboard', // 'dashboard' | 'clients' | 'schedule' | 'reports' | 'simulator'
+      activeTab: 'dashboard', // 'dashboard' | 'clients' | 'schedule' | 'reports' | 'simulator' | 'cloud'
       contextPersonId: 'all', // 'all' ou id de uma pessoa específica para filtrar todo o painel
       todayISO: getTodayISO(),
       hoveredChartYm: null,
@@ -386,7 +386,7 @@ function doPost(e) {
       vaultDetectedMode: 'unlock', // 'unlock' | 'first_setup'
       securityModalOpen: false,
 
-      // Aba Clientes & Contratos
+      // Aba Clientes e Contratos
       clientsSelectedPersonId: '',
       clientsSubView: 'contracts', // 'contracts' (Fichas por Contrato) | 'monthly' (Consolidado Mensal por Pessoa)
 
@@ -4512,16 +4512,16 @@ function doPost(e) {
           ${UI.syncMode === 'local' ? `
             <div class="rounded-2xl p-4 bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div class="flex items-start gap-3">
-                <i data-lucide="cloud-cog" class="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5"></i>
+                <i data-lucide="shield-alert" class="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5"></i>
                 <div>
-                  <h4 class="text-sm font-extrabold text-amber-950 dark:text-amber-200">Conecte sua Nuvem Gratuita para o Google Sites</h4>
+                  <h4 class="text-sm font-extrabold text-amber-950 dark:text-amber-200">Conecte seu Cofre na Nuvem (GitHub Pages & Apps Script V4)</h4>
                   <p class="text-xs text-amber-800 dark:text-amber-300/90 mt-0.5">
-                    Para que nenhuma baixa ou novo cliente se perca ao atualizar o Google Sites (e funcione em qualquer celular/PC), vincule seu Google Apps Script em 2 minutos.
+                    No momento seus dados estão salvos apenas no cofre local deste navegador. Vincule o Google Apps Script V4 na aba Nuvem e Segurança para sincronizar entre dispositivos.
                   </p>
                 </div>
               </div>
-              <button type="button" onclick="AppActions.openCloudModal()" class="shrink-0 px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-extrabold shadow-xs cursor-pointer">
-                Ativar Nuvem Permanente
+              <button type="button" onclick="AppActions.setTab('cloud')" class="shrink-0 px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-extrabold shadow-xs cursor-pointer">
+                Abrir Nuvem e Segurança
               </button>
             </div>
           ` : ''}
@@ -5469,7 +5469,7 @@ function doPost(e) {
     }
 
     // ============================================================================
-    // ABA 5: SIMULADOR PRICE & CENTRAL DE NUVEM GOOGLE SITES
+    // ABA 5: SIMULADOR DE EMPRÉSTIMO (TABELA PRICE & PARCELA FIXA)
     // ============================================================================
     function renderCloudSetupGrid(inputId) {
       const diag = UI.cloudDiag;
@@ -5710,34 +5710,103 @@ function doPost(e) {
             </div>
           </div>
 
-          <!-- CENTRAL DE SINCRONIZAÇÃO CRIPTOGRAFADA (GITHUB PAGES + APPS SCRIPT V4) + BACKUP -->
+        </div>
+      `;
+    }
+
+    // ============================================================================
+    // ABA 6: NUVEM E SEGURANÇA (COFRE AES-256-GCM, SENHA MESTRA, APPS SCRIPT V4 & BACKUPS)
+    // ============================================================================
+    function renderCloudSecurityTab() {
+      const isCloudSynced = UI.syncStatus === 'synced';
+      const syncLabel = isCloudSynced
+        ? `Conectado e Sincronizado${UI.lastSyncedTime ? ` (${UI.lastSyncedTime})` : ''}`
+        : UI.runtimeGasUrl
+        ? (UI.syncMessage || 'Aguardando sincronização')
+        : 'Somente Cofre Local (Nuvem não vinculada)';
+
+      return `
+        <div class="space-y-6">
+          <!-- PAINEL DE SEGURANÇA DO COFRE & SENHA MESTRA -->
           <div class="bg-white dark:bg-slate-900 rounded-2xl p-6 border border-slate-200/80 dark:border-slate-800 shadow-sm space-y-5">
-            <div class="flex flex-col md:flex-row md:items-center justify-between gap-3 pb-4 border-b border-slate-100 dark:border-slate-800">
-              <div>
-                <span class="text-[11px] font-extrabold uppercase tracking-wider text-teal-600 dark:text-teal-400">Criptografia Ponta a Ponta • AES-256-GCM + Token SHA-256</span>
-                <h3 class="text-lg font-extrabold text-slate-900 dark:text-white">Cofre na Nuvem (GitHub Pages) & Backups</h3>
-                <p class="text-xs text-slate-500">Seus clientes e contratos são criptografados no navegador antes de sair para a nuvem.</p>
+            <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-slate-100 dark:border-slate-800">
+              <div class="flex items-start gap-3.5">
+                <div class="w-11 h-11 rounded-2xl bg-gradient-to-br from-teal-600 to-emerald-500 text-white flex items-center justify-center shadow-sm shrink-0">
+                  <i data-lucide="shield-check" class="w-5 h-5"></i>
+                </div>
+                <div>
+                  <span class="text-[11px] font-extrabold uppercase tracking-wider text-teal-600 dark:text-teal-400">Proteção Zero-Knowledge Ativa</span>
+                  <h3 class="text-lg font-extrabold text-slate-900 dark:text-white">Segurança do Cofre & Criptografia</h3>
+                  <p class="text-xs text-slate-500 dark:text-slate-400">Gerencie sua Senha Mestra, bloqueio imediato de sessão e cópias de segurança criptografadas.</p>
+                </div>
               </div>
+
               <div class="flex flex-wrap items-center gap-2">
-                <button type="button" onclick="AppActions.openSecurityModal()" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-teal-50 hover:bg-teal-100 dark:bg-teal-950/60 text-teal-700 dark:text-teal-300 border border-teal-200 dark:border-teal-800 text-xs font-extrabold cursor-pointer">
+                <button type="button" onclick="AppActions.openSecurityModal()" class="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-teal-600 hover:bg-teal-500 text-white text-xs font-extrabold shadow-xs cursor-pointer">
                   <i data-lucide="key-round" class="w-3.5 h-3.5"></i> Trocar Senha Mestra
                 </button>
-                <button type="button" onclick="AppActions.exportEncryptedBackupJSON()" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 text-xs font-bold cursor-pointer">
-                  <i data-lucide="shield-check" class="w-3.5 h-3.5 text-teal-600"></i> Backup Cifrado (.vault)
+                <button type="button" onclick="AppActions.syncNow()" class="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs font-bold cursor-pointer">
+                  <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i> Sincronizar Agora
                 </button>
-                <button type="button" onclick="AppActions.exportBackupJSON()" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 text-xs font-bold cursor-pointer" title="Exporta JSON sem criptografia (guarde offline!)">
+                <button type="button" onclick="AppActions.lockVaultNow()" class="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 text-xs font-extrabold cursor-pointer">
+                  <i data-lucide="lock" class="w-3.5 h-3.5"></i> Trancar Cofre
+                </button>
+              </div>
+            </div>
+
+            <!-- Indicadores de Segurança -->
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-3.5 text-xs">
+              <div class="p-4 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/80 dark:border-emerald-800/70">
+                <span class="text-[11px] font-extrabold uppercase tracking-wider text-emerald-800 dark:text-emerald-300 block">Criptografia de Dados</span>
+                <strong class="text-sm font-extrabold text-emerald-950 dark:text-emerald-100 mt-1 block">AES-256-GCM Ponta a Ponta</strong>
+                <span class="text-[11px] text-emerald-700/90 dark:text-emerald-300/80 mt-0.5 block">PBKDF2-SHA256 (${PBKDF2_ITERATIONS.toLocaleString('pt-BR')} iterações)</span>
+              </div>
+
+              <div class="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700">
+                <span class="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400 block">Autenticação da API Nuvem</span>
+                <strong class="text-sm font-extrabold text-slate-900 dark:text-white mt-1 block">Token SHA-256 Vinculado</strong>
+                <span class="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 block">Leitura e escrita bloqueadas sem senha</span>
+              </div>
+
+              <div class="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700">
+                <span class="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400 block">Status da Nuvem</span>
+                <strong class="text-sm font-extrabold ${isCloudSynced ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'} mt-1 block truncate">${escapeHTML(syncLabel)}</strong>
+                <span class="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 block">${appState.people.length} cliente(s) • ${appState.loans.length} contrato(s) no cofre</span>
+              </div>
+            </div>
+
+            <!-- Barra de Backups e Restauração -->
+            <div class="pt-2 flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-700/70">
+              <div>
+                <h4 class="text-xs font-extrabold uppercase tracking-wider text-slate-700 dark:text-slate-200">Backups & Exportação da Carteira</h4>
+                <p class="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">Prefira sempre o Backup Cifrado (<code>.vault.json</code>) para guardar cópias na nuvem ou no computador.</p>
+              </div>
+              <div class="flex flex-wrap items-center gap-2">
+                <button type="button" onclick="AppActions.exportEncryptedBackupJSON()" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white hover:bg-slate-100 dark:bg-slate-900 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-extrabold text-teal-700 dark:text-teal-300 cursor-pointer">
+                  <i data-lucide="shield-check" class="w-3.5 h-3.5"></i> Backup Cifrado (.vault)
+                </button>
+                <button type="button" onclick="AppActions.exportBackupJSON()" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white hover:bg-slate-100 dark:bg-slate-900 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-bold cursor-pointer" title="Exporta JSON sem criptografia (guarde offline!)">
                   <i data-lucide="download" class="w-3.5 h-3.5 text-slate-600"></i> JSON Privado
                 </button>
-                <button type="button" onclick="AppActions.triggerImportJSON()" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 text-xs font-bold cursor-pointer">
+                <button type="button" onclick="AppActions.triggerImportJSON()" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white hover:bg-slate-100 dark:bg-slate-900 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-bold cursor-pointer">
                   <i data-lucide="upload" class="w-3.5 h-3.5 text-amber-600"></i> Importar Backup
                 </button>
-                <button type="button" onclick="AppActions.exportGeneralCSV()" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 text-xs font-bold cursor-pointer">
-                  <i data-lucide="file-spreadsheet" class="w-3.5 h-3.5 text-emerald-600"></i> CSV
+                <button type="button" onclick="AppActions.exportGeneralCSV()" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white hover:bg-slate-100 dark:bg-slate-900 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-bold cursor-pointer">
+                  <i data-lucide="file-spreadsheet" class="w-3.5 h-3.5 text-emerald-600"></i> Exportar CSV
                 </button>
-                <button type="button" onclick="AppActions.confirmClearEmptyVault()" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 text-xs font-bold cursor-pointer">
+                <button type="button" onclick="AppActions.confirmClearEmptyVault()" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/40 border border-rose-200/70 dark:border-rose-800/60 text-rose-600 dark:text-rose-400 text-xs font-bold cursor-pointer">
                   <i data-lucide="trash-2" class="w-3.5 h-3.5"></i> Zerar Cofre
                 </button>
               </div>
+            </div>
+          </div>
+
+          <!-- CENTRAL DE CONEXÃO COM GOOGLE APPS SCRIPT V4 & PUBLICAÇÃO GITHUB PAGES -->
+          <div class="bg-white dark:bg-slate-900 rounded-2xl p-6 border border-slate-200/80 dark:border-slate-800 shadow-sm space-y-5">
+            <div class="pb-4 border-b border-slate-100 dark:border-slate-800">
+              <span class="text-[11px] font-extrabold uppercase tracking-wider text-teal-600 dark:text-teal-400">Sincronização na Nuvem • GitHub Pages + Google Apps Script V4</span>
+              <h3 class="text-lg font-extrabold text-slate-900 dark:text-white">Configuração da Nuvem & Publicação</h3>
+              <p class="text-xs text-slate-500">Conecte ou atualize sua URL <code>/exec</code> do Google Apps Script V4 e gere o <code>index.html</code> limpo para o GitHub Pages.</p>
             </div>
 
             ${renderCloudSetupGrid('tab-cloud-url-input')}
@@ -6421,10 +6490,11 @@ function doPost(e) {
 
       const navTabs = [
         { id: 'dashboard', label: 'Painel Geral', icon: 'layout-dashboard' },
-        { id: 'clients', label: `Clientes & Contratos (${appState.people.length})`, icon: 'users' },
+        { id: 'clients', label: 'Clientes e Contratos', icon: 'users' },
         { id: 'schedule', label: 'Cronograma Geral', icon: 'calendar-clock', badge: portfolio.overdueCount || null },
         { id: 'reports', label: 'Relatórios p/ Clientes', icon: 'file-check-2' },
-        { id: 'simulator', label: 'Simulador & Nuvem', icon: 'cloud-cog' }
+        { id: 'simulator', label: 'Simulador', icon: 'calculator' },
+        { id: 'cloud', label: 'Nuvem e Segurança', icon: 'shield-check' }
       ];
 
       let bodyHTML = '';
@@ -6432,7 +6502,8 @@ function doPost(e) {
       else if (UI.activeTab === 'clients') bodyHTML = renderClientsTab(portfolio);
       else if (UI.activeTab === 'schedule') bodyHTML = renderScheduleTab(portfolio);
       else if (UI.activeTab === 'reports') bodyHTML = renderReportsTab(portfolio);
-      else bodyHTML = renderSimulatorTab();
+      else if (UI.activeTab === 'simulator') bodyHTML = renderSimulatorTab();
+      else bodyHTML = renderCloudSecurityTab();
 
       const personContextOptionsHTML = `
         <option value="all" ${UI.contextPersonId === 'all' ? 'selected' : ''}>Visão Geral — Todos (${appState.people.length})</option>
