@@ -1565,6 +1565,99 @@
       };
     }
 
+    function canonicalUsernameKey(rawUsername) {
+      const slug = normalizeUsernameSlug(rawUsername).replace(/[^a-z0-9._-]/g, '');
+      return slug.length >= 3 ? slug : '';
+    }
+
+    async function syncUsernameDirectoryIndex(uid, displayUsername, currentAuthEmail, pendingAuthEmail = '') {
+      if (!firestoreDb || !uid || !displayUsername || !currentAuthEmail) return;
+      const slug = canonicalUsernameKey(displayUsername);
+      const cleanAuthEmail = String(currentAuthEmail).trim().toLowerCase();
+      if (!slug || !cleanAuthEmail) return;
+
+      try {
+        const uIdxRef = doc(firestoreDb, 'usernames', slug);
+        const existingSnap = await withTimeout(getDoc(uIdxRef), 6000, 'UNAME_INDEX_GET_TIMEOUT');
+        if (existingSnap.exists()) {
+          const existingData = existingSnap.data() || {};
+          if (existingData.uid && existingData.uid !== uid) {
+            console.warn(`Conflito de índice de username "${slug}": pertence a outro UID.`);
+            return;
+          }
+        }
+
+        // Mantém estritamente os campos permitidos em firestore.rules: ['uid', 'authEmail', 'pendingAuthEmail', 'updatedAt']
+        const payload = {
+          uid,
+          authEmail: cleanAuthEmail,
+          updatedAt: new Date().toISOString()
+        };
+        const cleanPending = String(pendingAuthEmail || '').trim().toLowerCase();
+        if (cleanPending && cleanPending !== cleanAuthEmail && isValidRealEmail(cleanPending)) {
+          payload.pendingAuthEmail = cleanPending;
+        }
+        await withTimeout(setDoc(uIdxRef, payload), 6000, 'UNAME_INDEX_SET_TIMEOUT');
+      } catch (err) {
+        console.warn('Aviso ao sincronizar índice usernames/{usernameLower}:', err);
+      }
+    }
+
+    async function resolveLoginEmailCandidates(rawIdentifier) {
+      const trimmed = String(rawIdentifier || '').trim();
+      if (!trimmed) return { candidates: [], hasIndexDoc: false };
+      if (trimmed.includes('@')) {
+        return { candidates: [trimmed.toLowerCase()], hasIndexDoc: false };
+      }
+
+      const slug = canonicalUsernameKey(trimmed);
+      if (!slug) return { candidates: [], hasIndexDoc: false };
+
+      const candidates = [];
+      let hasIndexDoc = false;
+      const pushUnique = (em) => {
+        const clean = String(em || '').trim().toLowerCase();
+        if (clean && clean.includes('@') && !candidates.includes(clean)) {
+          candidates.push(clean);
+        }
+      };
+
+      if (firestoreDb) {
+        try {
+          const snap = await withTimeout(getDoc(doc(firestoreDb, 'usernames', slug)), 6000, 'UNAME_LOOKUP_TIMEOUT');
+          if (snap.exists()) {
+            hasIndexDoc = true;
+            const d = snap.data() || {};
+            if (d.authEmail) pushUnique(d.authEmail);
+            if (d.pendingAuthEmail) pushUnique(d.pendingAuthEmail);
+          }
+        } catch (err) {
+          console.warn('Aviso ao consultar usernames/{usernameLower} no login:', err);
+        }
+      }
+
+      // Fallback legado para contas sintéticas anteriores ainda não indexadas
+      pushUnique(`${slug}${USERNAME_INTERNAL_DOMAIN}`);
+      return { candidates, hasIndexDoc };
+    }
+
+    async function deleteUsernameDirectoryIndexQuietly(username, expectedUid = '') {
+      if (!firestoreDb || !username) return;
+      const slug = canonicalUsernameKey(username);
+      if (!slug) return;
+      try {
+        const ref = doc(firestoreDb, 'usernames', slug);
+        const snap = await withTimeout(getDoc(ref), 5000, 'UNAME_DEL_GET_TIMEOUT');
+        if (!snap.exists()) return;
+        const ownerUid = snap.data()?.uid || '';
+        if (!expectedUid || ownerUid === expectedUid || isCurrentUserAdmin()) {
+          await deleteDoc(ref);
+        }
+      } catch (err) {
+        console.warn('Aviso ao remover documento em usernames/{usernameLower}:', err);
+      }
+    }
+
     async function syncOwnProfileStatsQuietly(stateObj, approxBytes = 0, chunksCount = 0) {
       if (!firestoreUserDocRef || !firestoreUser) return;
       try {
@@ -1701,6 +1794,21 @@
         UI.currentUsername = profileData.username || fallbackUsername;
         UI.currentUserRole = profileData.role === 'admin' ? 'admin' : 'user';
         UI.userPasswordNotice = extractNoticeFromProfile(profileData);
+
+        // Auto-sincroniza o índice usernames/{usernameLower} -> authEmail (e limpa pendingRecoveryEmail se já confirmado no Auth)
+        const currentAuthEmailLower = String(user.email || '').trim().toLowerCase();
+        const pendingInProfile = String(profileData.pendingRecoveryEmail || '').trim().toLowerCase();
+        const stillPendingEmail = pendingInProfile && pendingInProfile !== currentAuthEmailLower ? pendingInProfile : '';
+        syncUsernameDirectoryIndex(uid, UI.currentUsername, currentAuthEmailLower, stillPendingEmail);
+
+        if (UI.currentUserEmail && (profileData.recoveryEmail !== UI.currentUserEmail || profileData.pendingRecoveryEmail)) {
+          updateDoc(firestoreUserDocRef, {
+            hasRecoveryEmail: true,
+            recoveryEmail: UI.currentUserEmail,
+            ...(pendingInProfile === currentAuthEmailLower ? { pendingRecoveryEmail: deleteField() } : {}),
+            updatedAt: new Date().toISOString()
+          }).catch(() => {});
+        }
 
         if (!isCurrentUserAdmin() && (UI.activeTab === 'cloud' || UI.activeTab === 'admin')) {
           UI.activeTab = 'dashboard';
@@ -5859,9 +5967,9 @@
 
       async submitPasswordResetForm(e) {
         if (e) e.preventDefault();
-        const rawEmail = (document.getElementById('auth-reset-email-input')?.value || '').trim().toLowerCase();
-        if (!isValidRealEmail(rawEmail)) {
-          UI.vaultError = 'Digite um endereço de e-mail válido cadastrado como e-mail de recuperação da sua conta.';
+        const rawInput = (document.getElementById('auth-reset-email-input')?.value || '').trim();
+        if (!rawInput || rawInput.length < 3) {
+          UI.vaultError = 'Digite seu e-mail de recuperação ou nome de usuário cadastrado.';
           UI.vaultNotice = '';
           renderApp();
           return;
@@ -5873,10 +5981,31 @@
         renderApp();
 
         try {
-          await sendPasswordResetEmail(firestoreAuth, rawEmail);
+          let targetResetEmail = '';
+          if (rawInput.includes('@')) {
+            targetResetEmail = rawInput.toLowerCase();
+          } else {
+            const { candidates } = await resolveLoginEmailCandidates(rawInput);
+            targetResetEmail = candidates.find((em) => isValidRealEmail(em)) || '';
+            if (!targetResetEmail) {
+              UI.vaultBusy = false;
+              UI.vaultError = 'Este nome de usuário ainda não possui um e-mail real de recuperação indexado. Se você já vinculou um e-mail, digite o próprio endereço de e-mail acima.';
+              renderApp();
+              return;
+            }
+          }
+
+          if (!isValidRealEmail(targetResetEmail)) {
+            UI.vaultBusy = false;
+            UI.vaultError = 'Digite um endereço de e-mail real válido (ex: seuemail@gmail.com).';
+            renderApp();
+            return;
+          }
+
+          await sendPasswordResetEmail(firestoreAuth, targetResetEmail);
           UI.vaultBusy = false;
           UI.authMode = 'login';
-          UI.vaultNotice = `Link de redefinição enviado para ${rawEmail}! Verifique sua caixa de entrada e a pasta de Spam.`;
+          UI.vaultNotice = `Link de redefinição enviado para ${targetResetEmail}! Verifique sua caixa de entrada e a pasta de Spam.`;
           renderApp();
         } catch (err) {
           console.error('Erro ao enviar recuperação de senha:', err);
@@ -5920,10 +6049,18 @@
               });
             } catch (ignore) {}
           }
+          // Atualiza imediatamente usernames/{slug} com pendingAuthEmail para que o login por Nome de Usuário
+          // funcione no exato instante em que o link de verificação for confirmado no e-mail!
+          await syncUsernameDirectoryIndex(
+            firestoreUser.uid,
+            UI.currentUsername,
+            firestoreUser.email,
+            newEmail
+          );
           UI.accountBusy = false;
           UI.accountMsg = {
             type: 'ok',
-            text: `Enviamos um link de confirmação para ${newEmail}! Assim que você clicar no link recebido no e-mail, ele passará a valer para login e recuperação ("Esqueci minha senha").`
+            text: `Enviamos um link de confirmação para ${newEmail}! Assim que você clicar no link recebido no e-mail, você poderá entrar tanto pelo seu Nome de Usuário (${UI.currentUsername}) quanto pelo e-mail, além de usar o "Esqueci minha senha".`
           };
           renderApp();
         } catch (err) {
@@ -5973,6 +6110,7 @@
             return;
           }
 
+          const slug = canonicalUsernameKey(rawUsername);
           const firebaseEmail = rawRegEmail || usernameToFirebaseEmail(rawUsername);
           UI.vaultBusy = true;
           UI.vaultError = '';
@@ -5980,11 +6118,29 @@
           renderApp();
 
           try {
+            // Impede que duas pessoas com e-mails diferentes cadastrem o mesmo Nome de Usuário
+            if (firestoreDb && slug) {
+              try {
+                const takenSnap = await withTimeout(getDoc(doc(firestoreDb, 'usernames', slug)), 6000, 'REG_UNAME_CHECK');
+                if (takenSnap.exists()) {
+                  UI.vaultBusy = false;
+                  UI.vaultError = 'Este nome de usuário já está em uso. Escolha outro nome ou clique em "Entrar".';
+                  renderApp();
+                  return;
+                }
+              } catch (chkErr) {
+                console.warn('Aviso ao verificar disponibilidade de username:', chkErr);
+              }
+            }
+
             pendingRegistrationUsername = rawUsername;
-            await createUserWithEmailAndPassword(firestoreAuth, firebaseEmail, password);
+            const userCred = await createUserWithEmailAndPassword(firestoreAuth, firebaseEmail, password);
+            if (userCred && userCred.user) {
+              await syncUsernameDirectoryIndex(userCred.user.uid, rawUsername, firebaseEmail);
+            }
             showToast(
               rawRegEmail
-                ? `Bem-vindo(a), ${rawUsername}! Use seu e-mail (${rawRegEmail}) para entrar ou recuperar senha.`
+                ? `Bem-vindo(a), ${rawUsername}! Você pode entrar com seu usuário ou com ${rawRegEmail}.`
                 : `Bem-vindo(a), ${rawUsername}! Sua conta foi criada em branco.`,
               'success'
             );
@@ -5998,7 +6154,7 @@
           return;
         }
 
-        // Modo Login: aceita tanto Nome de Usuário (contas sintéticas) quanto E-mail real cadastrado
+        // Modo Login: resolve Nome de Usuário -> authEmail (via usernames/{slug}) OU aceita E-mail direto
         if (rawUsername.length < 3) {
           UI.vaultError = 'Informe seu nome de usuário ou e-mail cadastrado.';
           renderApp();
@@ -6010,29 +6166,50 @@
           return;
         }
 
-        const firebaseEmail = rawUsername.includes('@')
-          ? rawUsername.toLowerCase()
-          : usernameToFirebaseEmail(rawUsername);
-        if (!firebaseEmail) {
-          UI.vaultError = 'Informe um nome de usuário ou e-mail válido.';
-          renderApp();
-          return;
-        }
-
         UI.vaultBusy = true;
         UI.vaultError = '';
         UI.vaultNotice = '';
         renderApp();
 
-        try {
-          await signInWithEmailAndPassword(firestoreAuth, firebaseEmail, password);
-          showToast('Bem-vindo(a) de volta!', 'success');
-        } catch (err) {
-          console.error('Erro login Firebase:', err);
+        const { candidates, hasIndexDoc } = await resolveLoginEmailCandidates(rawUsername);
+        if (!candidates || candidates.length === 0) {
           UI.vaultBusy = false;
-          UI.vaultError = mapFirebaseAuthError(err, 'login');
+          UI.vaultError = 'Informe um nome de usuário ou e-mail válido.';
           renderApp();
+          return;
         }
+
+        let lastErr = null;
+        for (let idx = 0; idx < candidates.length; idx++) {
+          const candidateEmail = candidates[idx];
+          try {
+            await signInWithEmailAndPassword(firestoreAuth, candidateEmail, password);
+            showToast('Bem-vindo(a) de volta!', 'success');
+            return;
+          } catch (err) {
+            lastErr = err;
+            const code = String(err?.code || '');
+            // Em bloqueio de rede ou excesso de tentativas, interrompe imediatamente sem tentar próximos candidatos
+            if (code === 'auth/too-many-requests' || code === 'auth/network-request-failed') {
+              break;
+            }
+          }
+        }
+
+        console.error('Erro login Firebase:', lastErr);
+        UI.vaultBusy = false;
+        const baseErrMsg = mapFirebaseAuthError(lastErr, 'login');
+        // Se digitou username sem @, falhou e ainda não há documento em usernames/{slug} (conta que vinculou e-mail na v23 antes da v23.1)
+        if (
+          !rawUsername.includes('@') &&
+          !hasIndexDoc &&
+          ['auth/invalid-credential', 'auth/user-not-found', 'auth/wrong-password'].includes(String(lastErr?.code || ''))
+        ) {
+          UI.vaultError = `${baseErrMsg} (Dica: se você vinculou um e-mail recentemente na versão anterior, entre 1 vez usando seu e-mail para sincronizar automaticamente o login por nome de usuário).`;
+        } else {
+          UI.vaultError = baseErrMsg;
+        }
+        renderApp();
       },
 
       async logoutAccount() {
@@ -6201,6 +6378,7 @@
 
           // 3) Apaga exclusivamente a carteira (portfolios/{uid}) e o perfil (users/{uid}) do usuário logado no Firestore
           // (Preserva system_secrets/admin_key e todas as demais contas intactas!)
+          await deleteUsernameDirectoryIndexQuietly(deletedUsername, uid);
           await deletePortfolioAndChunks(uid);
           const myUserDoc = doc(firestoreDb, 'users', uid);
           await deleteDoc(myUserDoc);
@@ -6565,7 +6743,8 @@
         renderApp();
 
         try {
-          // Apaga carteira + eventuais chunks (portfolios/{uid}) e perfil (users/{uid}) no Firestore
+          // Apaga índice de username, carteira + eventuais chunks (portfolios/{uid}) e perfil (users/{uid}) no Firestore
+          await deleteUsernameDirectoryIndexQuietly(modal.username, modal.uid);
           await deletePortfolioAndChunks(modal.uid);
           await deleteDoc(doc(firestoreDb, 'users', modal.uid));
           removeUserLocalCache(modal.uid);
@@ -12258,7 +12437,7 @@
                   </div>
                   ${UI.hasRecoveryEmail ? `
                     <p class="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
-                      E-mail ativo: <strong class="text-slate-900 dark:text-white">${escapeHTML(UI.currentUserEmail)}</strong>. Você pode usar este e-mail para entrar e para redefinir sua senha em <em>"Esqueci minha senha"</em>.
+                      E-mail ativo: <strong class="text-slate-900 dark:text-white">${escapeHTML(UI.currentUserEmail)}</strong>. Você pode entrar tanto com seu usuário (<strong>${escapeHTML(UI.currentUsername)}</strong>) quanto com este e-mail, além de recuperar senha em <em>"Esqueci minha senha"</em>.
                     </p>
                   ` : `
                     <p class="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
@@ -13734,19 +13913,19 @@
               <form onsubmit="AppActions.submitPasswordResetForm(event)" class="space-y-4">
                 <div>
                   <label for="auth-reset-email-input" class="block text-xs font-extrabold text-slate-700 dark:text-slate-300 mb-1.5">
-                    E-mail Cadastrado na Conta
+                    E-mail ou Nome de Usuário da Conta
                   </label>
                   <input
                     id="auth-reset-email-input"
-                    type="email"
+                    type="text"
                     required
                     autofocus
-                    autocomplete="email"
-                    placeholder="Ex: seuemail@gmail.com"
+                    autocomplete="username"
+                    placeholder="Ex: seuemail@gmail.com ou joaosilva"
                     class="w-full px-4 py-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-white text-sm font-bold focus:outline-none focus:ring-2 focus:ring-teal-500"
                   />
                   <p class="text-[11px] text-slate-400 mt-1.5 leading-relaxed">
-                    Caso sua conta tenha sido criada sem e-mail (apenas com nome de usuário), solicite orientação ao Administrador ou vincule um e-mail em <em>Minha Conta</em> após entrar.
+                    O link oficial de redefinição será enviado para o e-mail de recuperação vinculado à sua conta.
                   </p>
                 </div>
 
