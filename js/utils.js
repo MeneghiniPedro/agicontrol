@@ -1,7 +1,7 @@
 // ============================================================================
-// AgiControl v1.2.0 — Utilitários Puros, Matemática Price, Decoders & WebCrypto
+// AgiControl v1.2.1 — Utilitários Puros, Matemática Price, Decoders & WebCrypto
 // ============================================================================
-import { USERNAME_INTERNAL_DOMAIN, PBKDF2_ITERATIONS } from './config.js?v=1.2.0';
+import { USERNAME_INTERNAL_DOMAIN, PBKDF2_ITERATIONS } from './config.js?v=1.2.1';
 
 export function generateId(prefix = 'id_') {
   const safePrefix = String(prefix || 'id_').replace(/[^a-zA-Z0-9_-]/g, '');

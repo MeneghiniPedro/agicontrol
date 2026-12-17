@@ -1,7 +1,7 @@
 // ============================================================================
-// AgiControl v1.2.0 — Motor do Controle Financeiro, Saldos Datados, Pares & OFX
+// AgiControl v1.2.1 — Motor do Controle Financeiro, Saldos Datados, Pares & OFX
 // ============================================================================
-import { COLOR_THEMES, FIN_WIDGET_CATALOG } from './config.js?v=1.2.0';
+import { COLOR_THEMES, FIN_WIDGET_CATALOG } from './config.js?v=1.2.1';
 import {
   getTodayISO,
   sanitizeSafeId,
@@ -14,8 +14,8 @@ import {
   generateId,
   formatBRL,
   addMonthsToYM
-} from './utils.js?v=1.2.0';
-import { UI, session } from './state.js?v=1.2.0';
+} from './utils.js?v=1.2.1';
+import { UI, session } from './state.js?v=1.2.1';
 
 export function createDefaultFinanceState(todayISO = getTodayISO()) {
   const ym = String(todayISO || getTodayISO()).slice(0, 7);
@@ -212,7 +212,7 @@ export function normalizeFinanceState(rawFin, fallbackTodayISO = getTodayISO()) 
       .map((w, idx) => ({
         id: sanitizeSafeId(w.id || `w_${w.type}_${idx}`, 'w_'),
         type: w.type,
-        title: w.title || FIN_WIDGET_CATALOG[w.type].title,
+        title: (w.type === 'monthly_forecast' && w.title === 'Previsão do Mês (Receitas vs. Gastos Previstos)') ? FIN_WIDGET_CATALOG.monthly_forecast.title : (w.title || FIN_WIDGET_CATALOG[w.type].title),
         enabled: w.enabled !== false,
         order: typeof w.order === 'number' ? w.order : idx
       }))
@@ -805,20 +805,13 @@ export function computeFinanceOverview(referenceMonthYM = null) {
     targetMonthFixedIncomes.filter((fi) => fi.active !== false).reduce((s, fi) => s + fi.amount, 0)
   );
 
-  // Projeção do Mês (Realizado no orçamento + itens fixos ativos ainda não lançados nas contas do orçamento)
-  const targetMonthPendingFixedExpenses = round2(
-    targetMonthFixedExpenses
-      .filter((fe) => fe.active !== false && !fe.isLaunched && fe.isAccInBudget)
-      .reduce((s, fe) => s + fe.amount, 0)
-  );
-  const targetMonthPendingFixedIncomes = round2(
-    targetMonthFixedIncomes
-      .filter((fi) => fi.active !== false && !fi.isLaunched && fi.isAccInBudget)
-      .reduce((s, fi) => s + fi.amount, 0)
-  );
-  const projectedMonthIncome = round2(monthIncome + targetMonthPendingFixedIncomes);
-  const projectedMonthExpense = round2(monthExpense + targetMonthPendingFixedExpenses);
-  const projectedMonthNet = round2(projectedMonthIncome - projectedMonthExpense);
+  // Planejamento Fixo Puro vs. Realizado & Projeção Conservadora de Fechamento:
+  // Previsto exibe sempre a base fixa ativa cadastrada; a projeção de fechamento usa max(Previsto, Realizado) em cada ponta
+  const fixedNetPlanned = round2(targetMonthFixedIncomeTotal - targetMonthFixedTotal);
+  const projectedMonthIncome = round2(Math.max(targetMonthFixedIncomeTotal, monthIncome));
+  const projectedMonthExpense = round2(Math.max(targetMonthFixedTotal, monthExpense));
+  const estimatedClosingNet = round2(projectedMonthIncome - projectedMonthExpense);
+  const projectedMonthNet = estimatedClosingNet;
 
   const budgetTabFixedExpenses = enrichFixedList(rawBudgetForTab.fixedExpenses, 'expense');
   const budgetTabFixedTotal = round2(
@@ -915,8 +908,8 @@ export function computeFinanceOverview(referenceMonthYM = null) {
     targetMonthFixedTotal,
     targetMonthFixedIncomes,
     targetMonthFixedIncomeTotal,
-    targetMonthPendingFixedExpenses,
-    targetMonthPendingFixedIncomes,
+    fixedNetPlanned,
+    estimatedClosingNet,
     projectedMonthIncome,
     projectedMonthExpense,
     projectedMonthNet,

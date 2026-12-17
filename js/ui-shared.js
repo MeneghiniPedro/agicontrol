@@ -1,5 +1,5 @@
 // ============================================================================
-// AgiControl v1.2.0 — Telas Compartilhadas (Auth, Backup, Admin, Nuvem & Modais)
+// AgiControl v1.2.1 — Telas Compartilhadas (Auth, Backup, Admin, Nuvem & Modais)
 // ============================================================================
 import {
   APP_VERSION,
@@ -7,7 +7,7 @@ import {
   COLOR_THEMES,
   FIN_WIDGET_CATALOG,
   renderAgiControlLogoSVG
-} from './config.js?v=1.2.0';
+} from './config.js?v=1.2.1';
 import {
   escapeHTML,
   formatBRL,
@@ -18,16 +18,16 @@ import {
   getInitials,
   round2,
   calculateImplicitRate
-} from './utils.js?v=1.2.0';
+} from './utils.js?v=1.2.1';
 import {
   UI,
   session,
   isCurrentUserAdmin,
   isFinanceModule,
   isPayablesMode
-} from './state.js?v=1.2.0';
-import { computePortfolio } from './engine-loans.js?v=1.2.0';
-import { createDefaultFinanceState, normalizeFinanceState, computeFinanceOverview, getAccountTypeLabel } from './engine-finance.js?v=1.2.0';
+} from './state.js?v=1.2.1';
+import { computePortfolio } from './engine-loans.js?v=1.2.1';
+import { createDefaultFinanceState, normalizeFinanceState, computeFinanceOverview, getAccountTypeLabel } from './engine-finance.js?v=1.2.1';
 
 export function renderStatusBadge(status, extraDays = null) {
   if (status === 'paid') {
@@ -2239,20 +2239,12 @@ export function renderModals() {
                 <input id="ffix-day" type="number" min="1" max="31" value="${d.dueDay || (isInc ? 5 : 10)}" class="w-full px-3 py-2.5 rounded-xl text-sm font-bold tabular-nums bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
               </div>
             </div>
-            <div class="grid grid-cols-2 gap-3">
-              <div>
-                <label class="block text-xs font-bold mb-1">${isInc ? 'Categoria de Receita' : 'Categoria de Despesa'}</label>
-                <select id="ffix-cat" class="w-full px-3 py-2.5 rounded-xl text-xs font-bold bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
-                  <option value="">Sem Categoria</option>
-                  ${matchingCats.map((c) => `<option value="${c.id}" ${d.categoryId === c.id ? 'selected' : ''}>${escapeHTML(c.name)}</option>`).join('')}
-                </select>
-              </div>
-              <div>
-                <label class="block text-xs font-bold mb-1">Conta Padrão</label>
-                <select id="ffix-acc" class="w-full px-3 py-2.5 rounded-xl text-xs font-bold bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
-                  ${(fin.accounts || []).map((a) => `<option value="${a.id}" ${d.accountId === a.id ? 'selected' : ''}>${escapeHTML(a.name)}</option>`).join('')}
-                </select>
-              </div>
+            <div>
+              <label class="block text-xs font-bold mb-1">${isInc ? 'Categoria de Receita' : 'Categoria de Despesa'}</label>
+              <select id="ffix-cat" class="w-full px-3 py-2.5 rounded-xl text-xs font-bold bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+                <option value="">Sem Categoria</option>
+                ${matchingCats.map((c) => `<option value="${c.id}" ${d.categoryId === c.id ? 'selected' : ''}>${escapeHTML(c.name)}</option>`).join('')}
+              </select>
             </div>
             <label class="flex items-center gap-2 text-xs font-bold cursor-pointer">
               <input id="ffix-active" type="checkbox" ${d.active !== false ? 'checked' : ''} class="w-4 h-4 rounded ${isInc ? 'accent-emerald-600' : 'accent-indigo-600'}" />

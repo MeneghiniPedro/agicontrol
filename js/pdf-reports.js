@@ -1,7 +1,7 @@
 // ============================================================================
-// AgiControl v1.2.0 — Relatórios Gerenciais, Extratos WhatsApp/HTML & PDF A4
+// AgiControl v1.2.1 — Relatórios Gerenciais, Extratos WhatsApp/HTML & PDF A4
 // ============================================================================
-import { APP_VERSION } from './config.js?v=1.2.0';
+import { APP_VERSION } from './config.js?v=1.2.1';
 import {
   round2,
   formatYMShort,
@@ -10,10 +10,10 @@ import {
   formatPct,
   escapeHTML,
   pdfSafeText
-} from './utils.js?v=1.2.0';
-import { UI, isPayablesMode } from './state.js?v=1.2.0';
-import { computePortfolio } from './engine-loans.js?v=1.2.0';
-import { computeAccountBalanceAtDate, computeFinanceOverview } from './engine-finance.js?v=1.2.0';
+} from './utils.js?v=1.2.1';
+import { UI, isPayablesMode } from './state.js?v=1.2.1';
+import { computePortfolio } from './engine-loans.js?v=1.2.1';
+import { computeAccountBalanceAtDate, computeFinanceOverview } from './engine-finance.js?v=1.2.1';
 
 export function buildFinanceReportPayload() {
   const ov = computeFinanceOverview(UI.finReportMonth || UI.finSelectedMonth);
@@ -92,7 +92,7 @@ export function buildFinanceReportPayload() {
   let fixedItems = [];
   if (mode === 'month') {
     const b = ov.fin.budgets?.[repYM]?.fixedExpenses || [];
-    fixedItems = b.filter((f) => f.active !== false && (!f.accountId || scopedAccIds.has(f.accountId) || accScope === 'budget_only'));
+    fixedItems = b.filter((f) => f.active !== false);
   } else {
     Object.entries(ov.fin.budgets || {}).forEach(([ymKey, bVal]) => {
       if (mode === 'year' && !ymKey.startsWith(repYear)) return;

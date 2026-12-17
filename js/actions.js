@@ -1,5 +1,5 @@
 // ============================================================================
-// AgiControl v1.2.0 — Controlador de Ações da Interface (window.AppActions)
+// AgiControl v1.2.1 — Controlador de Ações da Interface (window.AppActions)
 // ============================================================================
 import {
   COLOR_THEMES,
@@ -7,7 +7,7 @@ import {
   THEME_LOCAL_KEY,
   DEFAULT_PAGE_LIMIT,
   USERNAME_INTERNAL_DOMAIN
-} from './config.js?v=1.2.0';
+} from './config.js?v=1.2.1';
 import {
   getTodayISO,
   generateId,
@@ -34,7 +34,7 @@ import {
   usernameToFirebaseEmail,
   decodeOFXArrayBuffer,
   isEncryptedVaultEnvelope
-} from './utils.js?v=1.2.0';
+} from './utils.js?v=1.2.1';
 import {
   UI,
   session,
@@ -44,13 +44,14 @@ import {
   isCurrentUserAdmin,
   isPayablesMode,
   getActiveContextEntityId,
+  syncMobileHeaderLayout,
   updateNavTabsScrollArrows,
   copyTextToClipboard,
   showToast,
   saveUserLocalCache,
   saveWelcomeDismissedLocal,
   removeUserLocalCache
-} from './state.js?v=1.2.0';
+} from './state.js?v=1.2.1';
 import {
   normalizeOrMigrateState,
   encryptStateToEnvelope,
@@ -58,7 +59,7 @@ import {
   ensureValidSelections,
   computePortfolio,
   computeSimulator
-} from './engine-loans.js?v=1.2.0';
+} from './engine-loans.js?v=1.2.1';
 import {
   createDefaultFinanceState,
   normalizeFinanceState,
@@ -67,7 +68,7 @@ import {
   getTxSubTypeLabel,
   parseOFXFileContent,
   computeFinanceOverview
-} from './engine-finance.js?v=1.2.0';
+} from './engine-finance.js?v=1.2.1';
 import {
   buildClientReportData,
   generateWhatsAppReportText,
@@ -76,7 +77,7 @@ import {
   buildFinanceReportPayload,
   generateVectorFinanceReportPDF,
   renderFinanceReportPrintFallbackHTML
-} from './pdf-reports.js?v=1.2.0';
+} from './pdf-reports.js?v=1.2.1';
 import {
   cleanupFirestoreSubscriptions,
   mapFirebaseAuthError,
@@ -106,7 +107,7 @@ import {
   updateDoc,
   deleteDoc,
   deleteField
-} from './firebase-sync.js?v=1.2.0';
+} from './firebase-sync.js?v=1.2.1';
 
 export const AppActions = {
   setTab(tab) {
@@ -2922,31 +2923,9 @@ body { font-family: 'Inter', system-ui, sans-serif; background: #f8fafc; color: 
             return t;
           });
 
-        const nextBudgets = { ...(fin.budgets || {}) };
-        Object.entries(nextBudgets).forEach(([ymKey, bVal]) => {
-          if (!bVal || typeof bVal !== 'object') return;
-          nextBudgets[ymKey] = {
-            ...bVal,
-            fixedExpenses: Array.isArray(bVal.fixedExpenses)
-              ? bVal.fixedExpenses.map((fe) =>
-                  fe.launchedTxId && removeIdSet.has(fe.launchedTxId)
-                    ? { ...fe, launchedTxId: '' }
-                    : fe
-                )
-              : [],
-            fixedIncomes: Array.isArray(bVal.fixedIncomes)
-              ? bVal.fixedIncomes.map((fi) =>
-                  fi.launchedTxId && removeIdSet.has(fi.launchedTxId)
-                    ? { ...fi, launchedTxId: '' }
-                    : fi
-                )
-              : []
-          };
-        });
-
         UI.finSelectedTxIds = [];
         await window.AppActions.persistFinanceState(
-          { ...fin, transactions: nextTxs, budgets: nextBudgets },
+          { ...fin, transactions: nextTxs },
           `Exclusão em massa de ${targets.length} lançamento(s)`,
           unlinkedCount > 0
             ? `${targets.length} lançamento(s) excluído(s) (${unlinkedCount} contrapartida(s) desvinculada(s) automaticamente).`
@@ -2979,26 +2958,9 @@ body { font-family: 'Inter', system-ui, sans-serif; background: #f8fafc; color: 
               ? { ...t, transferPairId: '', pairedTxId: '', pairedAccountId: '' }
               : t
           );
-        const nextBudgets = { ...(fin.budgets || {}) };
-        Object.entries(nextBudgets).forEach(([ymKey, bVal]) => {
-          if (!bVal || typeof bVal !== 'object') return;
-          nextBudgets[ymKey] = {
-            ...bVal,
-            fixedExpenses: Array.isArray(bVal.fixedExpenses)
-              ? bVal.fixedExpenses.map((fe) =>
-                  fe.launchedTxId === txId ? { ...fe, launchedTxId: '' } : fe
-                )
-              : [],
-            fixedIncomes: Array.isArray(bVal.fixedIncomes)
-              ? bVal.fixedIncomes.map((fi) =>
-                  fi.launchedTxId === txId ? { ...fi, launchedTxId: '' } : fi
-                )
-              : []
-          };
-        });
         UI.finSelectedTxIds = (UI.finSelectedTxIds || []).filter((id) => id !== txId);
         await window.AppActions.persistFinanceState(
-          { ...fin, transactions: nextTxs, budgets: nextBudgets },
+          { ...fin, transactions: nextTxs },
           `Lançamento "${tx.description}" removido`,
           hasPartner ? 'Lançamento removido e outra ponta da transferência desvinculada.' : 'Lançamento removido.'
         );
@@ -3490,10 +3452,8 @@ body { font-family: 'Inter', system-ui, sans-serif; background: #f8fafc; color: 
             name: '',
             amount: '',
             categoryId: matchingCats[0]?.id || '',
-            accountId: fin.accounts[0]?.id || '',
             dueDay: fixedKind === 'income' ? 5 : 10,
-            active: true,
-            launchedTxId: ''
+            active: true
           }
     };
     triggerRender();
@@ -3518,7 +3478,6 @@ body { font-family: 'Inter', system-ui, sans-serif; background: #f8fafc; color: 
     const amount = Math.max(0.01, round2(Number(document.getElementById('ffix-amount')?.value) || 0));
     const dueDay = Math.max(1, Math.min(31, Math.round(Number(document.getElementById('ffix-day')?.value) || (isInc ? 5 : 10))));
     const categoryId = document.getElementById('ffix-cat')?.value || '';
-    const accountId = document.getElementById('ffix-acc')?.value || fin.accounts[0]?.id || '';
     const active = Boolean(document.getElementById('ffix-active')?.checked);
 
     if (!name) {
@@ -3540,9 +3499,9 @@ body { font-family: 'Inter', system-ui, sans-serif; background: #f8fafc; color: 
       amount,
       dueDay,
       categoryId,
-      accountId,
+      accountId: UI.finFixedModal.data.accountId || '',
       active,
-      launchedTxId: UI.finFixedModal.data.launchedTxId || ''
+      launchedTxId: ''
     };
 
     const listKey = isInc ? 'fixedIncomes' : 'fixedExpenses';
@@ -3617,84 +3576,6 @@ body { font-family: 'Inter', system-ui, sans-serif; background: #f8fafc; color: 
       `Planejamento fixo e metas copiados de ${formatYMShort(prevYM)} para ${formatYMShort(ym)}`,
       `Copiado de ${formatYMShort(prevYM)}: ${copiedInc.length} receita(s) fixa(s) e ${copiedExp.length} gasto(s) fixo(s)!`
     );
-  },
-
-  async launchFinFixedAsTransaction(fixedId, fixedKind = 'expense') {
-    if (session.isModalSubmitting) return;
-    ensureFinanceSeededOnAccess(session.appState);
-    const fin = normalizeFinanceState(session.appState.finance, UI.todayISO);
-    const ym = UI.finBudgetMonth || UI.finSelectedMonth;
-    const curBudget = fin.budgets?.[ym] || { categoryLimits: {}, fixedExpenses: [], fixedIncomes: [] };
-    const isInc = fixedKind === 'income' || Boolean((curBudget.fixedIncomes || []).some((f) => f.id === fixedId));
-    const listKey = isInc ? 'fixedIncomes' : 'fixedExpenses';
-    const fe = (curBudget[listKey] || []).find((f) => f.id === fixedId);
-    if (!fe) return;
-
-    const labelNoun = isInc ? 'Receita fixa' : 'Gasto fixo';
-    const alreadyExists = fe.launchedTxId && (fin.transactions || []).some((t) => t.id === fe.launchedTxId);
-    const performLaunch = async () => {
-      if (session.isModalSubmitting) return;
-      session.isModalSubmitting = true;
-      try {
-        const [yNum, mNum] = ym.split('-').map(Number);
-        const maxDay = new Date(yNum, mNum, 0).getDate();
-        const dayClamped = String(Math.min(fe.dueDay || (isInc ? 5 : 10), maxDay)).padStart(2, '0');
-        const txDate = `${ym}-${dayClamped}`;
-        const newTxId = generateId(isInc ? 'tx_fixinc_' : 'tx_fix_');
-
-        const txObj = {
-          id: newTxId,
-          kind: isInc ? 'income' : 'expense',
-          subType: 'regular',
-          date: txDate,
-          ym,
-          amount: round2(fe.amount),
-          description: `${fe.name}`,
-          accountId: fe.accountId || fin.accounts[0]?.id || '',
-          toAccountId: '',
-          categoryId: fe.categoryId || '',
-          status: 'pending',
-          fitid: '',
-          source: isInc ? 'fixed_income' : 'fixed_expense',
-          notes: `${labelNoun} mensal (${formatYMShort(ym)})`
-        };
-
-        const nextFixed = (curBudget[listKey] || []).map((item) =>
-          item.id === fixedId ? { ...item, launchedTxId: newTxId } : item
-        );
-
-        await window.AppActions.persistFinanceState(
-          {
-            ...fin,
-            transactions: [...(fin.transactions || []), txObj],
-            budgets: {
-              ...(fin.budgets || {}),
-              [ym]: { ...curBudget, [listKey]: nextFixed }
-            }
-          },
-          `${labelNoun} "${fe.name}" lançada no extrato de ${formatYMShort(ym)}`,
-          `${labelNoun} "${fe.name}" registrada em Lançamentos!`
-        );
-      } finally {
-        session.isModalSubmitting = false;
-      }
-    };
-
-    if (alreadyExists) {
-      UI.confirmModal = {
-        title: `"${fe.name}" já possui lançamento neste mês`,
-        message: `Este item fixo já possui um lançamento vinculado em ${formatYMShort(ym)}. Deseja gerar mais um lançamento mesmo assim?`,
-        confirmLabel: 'Sim, lançar novamente',
-        onConfirm: async () => {
-          UI.confirmModal = null;
-          await performLaunch();
-        }
-      };
-      triggerRender();
-      return;
-    }
-
-    await performLaunch();
   },
 
   confirmDeleteFinFixed(fixedId, fixedKind = 'expense') {

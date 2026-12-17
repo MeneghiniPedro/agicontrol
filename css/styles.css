@@ -1,4 +1,4 @@
-/* AgiControl v1.2.0 — Estilos Globais, Header Mobile & Impressão A4 */
+/* AgiControl v1.2.1 — Estilos Globais, Header Mobile & Impressão A4 */
 body { font-family: 'Inter', system-ui, -apple-system, sans-serif; }
 .tabular-nums { font-variant-numeric: tabular-nums; }
 .touch-scroll-x { -webkit-overflow-scrolling: touch; scrollbar-width: thin; }
@@ -12,44 +12,38 @@ body { font-family: 'Inter', system-ui, -apple-system, sans-serif; }
 /* Evita que o Scroll Anchoring do navegador mobile brigue com a transição de altura do cabeçalho sticky */
 html, body { overflow-anchor: none; }
 
-/* Recolhimento suave e sem glitch/piscadas no mobile (Grid 1fr -> 0fr com camada GPU pré-promovida) */
+/* Cabeçalho Mobile em Camada Sobreposta (Fixed Overlay) com Movimento Livre 1:1 Pixel a Pixel */
 #app-main-header {
-  transform: translateZ(0);
-  -webkit-backface-visibility: hidden;
-  backface-visibility: hidden;
-}
-.mobile-header-collapsible {
-  display: grid;
-  grid-template-rows: 1fr;
-  transition: grid-template-rows 360ms cubic-bezier(0.32, 0.72, 0, 1);
-  will-change: grid-template-rows;
-}
-.mobile-header-collapsible > .mobile-header-collapsible-inner {
-  overflow: hidden;
-  min-height: 0;
-  opacity: 1;
   transform: translate3d(0, 0, 0);
   -webkit-backface-visibility: hidden;
   backface-visibility: hidden;
-  transition:
-    opacity 280ms cubic-bezier(0.32, 0.72, 0, 1),
-    transform 360ms cubic-bezier(0.32, 0.72, 0, 1);
-  will-change: opacity, transform;
 }
 @media (max-width: 1023px) {
-  .mobile-header-collapsible.is-collapsed {
-    grid-template-rows: 0fr;
+  #app-main-header {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    will-change: transform;
+    transform: translate3d(0, calc(-1 * var(--mobile-header-offset, 0px)), 0);
+    transition: none !important;
+  }
+  #mobile-collapsible-top-rows {
+    will-change: opacity;
+    opacity: var(--mobile-top-rows-opacity, 1);
+    transition: none !important;
+  }
+  #app-main-spacer {
+    display: block;
+    width: 100%;
+    height: var(--mobile-header-total-h, 134px);
+    flex-shrink: 0;
     pointer-events: none;
   }
-  .mobile-header-collapsible.is-collapsed > .mobile-header-collapsible-inner {
-    opacity: 0;
-    transform: translate3d(0, -10px, 0);
-  }
 }
-@media (prefers-reduced-motion: reduce) {
-  .mobile-header-collapsible,
-  .mobile-header-collapsible > .mobile-header-collapsible-inner {
-    transition-duration: 1ms !important;
+@media (min-width: 1024px) {
+  #app-main-spacer {
+    display: none;
   }
 }
 

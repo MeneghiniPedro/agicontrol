@@ -1,13 +1,13 @@
 // ============================================================================
-// AgiControl v1.2.0 — Estado Central Compartilhado (UI, Sessão & Ponte de Render)
+// AgiControl v1.2.1 — Estado Central Compartilhado (UI, Sessão & Ponte de Render)
 // ============================================================================
 import {
   DEFAULT_PAGE_LIMIT,
   LOCAL_USER_CACHE_PREFIX,
   WELCOME_LOCAL_PREFIX,
   loadInitialThemePreference
-} from './config.js?v=1.2.0';
-import { getTodayISO } from './utils.js?v=1.2.0';
+} from './config.js?v=1.2.1';
+import { getTodayISO } from './utils.js?v=1.2.1';
 
 export function createInitialPortfolioState() {
   return {
@@ -108,8 +108,9 @@ export const UI = {
   lastStorageBytes: 0,
   lastStorageChunks: 0,
 
-  // Recolhimento dinâmico das duas primeiras linhas do cabeçalho no mobile ao rolar para baixo
+  // Deslocamento contínuo 1:1 (em px) da camada sobreposta do cabeçalho mobile
   mobileHeaderCollapsed: false,
+  mobileHeaderOffset: 0,
 
   // Estado do Módulo Controle Financeiro (100% independente de Empréstimos)
   finSelectedMonth: getTodayISO().slice(0, 7),
@@ -241,90 +242,122 @@ export function getCurrentScrollY() {
 }
 
 let lastMobileScrollY = getCurrentScrollY();
-let minScrollYWhileOpen = lastMobileScrollY;
-let maxScrollYWhileCollapsed = lastMobileScrollY;
-let mobileHeaderLockUntil = 0;
-let mobileScrollTicking = false;
+let cachedTopRowsHeight = 88;
+let cachedTotalHeaderHeight = 134;
+let headerResizeObserver = null;
+let observedHeaderNode = null;
 
-export function applyMobileHeaderCollapseDOM(collapsed) {
+function applyMobileHeaderOffsetDOM(offsetPx, maxOffsetPx) {
+  const headerEl = document.getElementById('app-main-header');
   const topRows = document.getElementById('mobile-collapsible-top-rows');
-  if (!topRows) return;
-  topRows.classList.toggle('is-collapsed', collapsed);
+  const clamped = Math.max(0, Math.min(maxOffsetPx, offsetPx));
+  UI.mobileHeaderOffset = clamped;
+  UI.mobileHeaderCollapsed = maxOffsetPx > 0 && clamped >= maxOffsetPx - 1;
+
+  if (headerEl) {
+    headerEl.style.setProperty('--mobile-header-offset', `${clamped.toFixed(2)}px`);
+  }
+  if (topRows) {
+    const progress = maxOffsetPx > 0 ? clamped / maxOffsetPx : 0;
+    const opacity = Math.max(0, Math.min(1, 1 - progress * 1.08));
+    topRows.style.setProperty('--mobile-top-rows-opacity', opacity.toFixed(3));
+    topRows.style.pointerEvents = progress >= 0.92 ? 'none' : '';
+  }
 }
 
-export function setMobileHeaderCollapsed(nextCollapsed, currentY = getCurrentScrollY()) {
-  if (UI.mobileHeaderCollapsed === nextCollapsed) return;
-  UI.mobileHeaderCollapsed = nextCollapsed;
-  minScrollYWhileOpen = currentY;
-  maxScrollYWhileCollapsed = currentY;
-  // Bloqueia oscilações involuntárias de scroll durante os 380ms da transição suave em CSS
-  mobileHeaderLockUntil = performance.now() + 380;
-  applyMobileHeaderCollapseDOM(nextCollapsed);
+export function syncMobileHeaderLayout() {
+  const headerEl = document.getElementById('app-main-header');
+  const topRows = document.getElementById('mobile-collapsible-top-rows');
+  const spacerEl = document.getElementById('app-main-spacer');
+  if (!headerEl || !topRows) return;
+
+  if (typeof ResizeObserver === 'function' && observedHeaderNode !== headerEl) {
+    if (headerResizeObserver) {
+      try { headerResizeObserver.disconnect(); } catch (ignore) {}
+    }
+    observedHeaderNode = headerEl;
+    headerResizeObserver = new ResizeObserver(() => {
+      measureAndApplyHeaderBounds();
+    });
+    headerResizeObserver.observe(headerEl);
+    headerResizeObserver.observe(topRows);
+  }
+
+  measureAndApplyHeaderBounds(spacerEl);
+}
+
+function measureAndApplyHeaderBounds(spacerOverride = null) {
+  const headerEl = document.getElementById('app-main-header');
+  const topRows = document.getElementById('mobile-collapsible-top-rows');
+  const spacerEl = spacerOverride || document.getElementById('app-main-spacer');
+  if (!headerEl || !topRows) return;
+
+  if (window.innerWidth >= 1024) {
+    UI.mobileHeaderOffset = 0;
+    UI.mobileHeaderCollapsed = false;
+    headerEl.style.removeProperty('--mobile-header-offset');
+    topRows.style.removeProperty('--mobile-top-rows-opacity');
+    topRows.style.pointerEvents = '';
+    lastMobileScrollY = getCurrentScrollY();
+    return;
+  }
+
+  const measuredTotal = headerEl.offsetHeight;
+  const measuredTop = topRows.offsetHeight;
+  if (measuredTotal > 0) cachedTotalHeaderHeight = measuredTotal;
+  if (measuredTop > 0) cachedTopRowsHeight = measuredTop;
+
+  if (spacerEl && cachedTotalHeaderHeight > 0) {
+    spacerEl.style.setProperty('--mobile-header-total-h', `${cachedTotalHeaderHeight}px`);
+  }
+
+  const currentY = getCurrentScrollY();
+  const maxOffset = Math.max(0, cachedTopRowsHeight);
+  // Jamais recolhe mais do que o próprio scrollY atual no topo da página
+  const boundedOffset = Math.min(UI.mobileHeaderOffset || 0, maxOffset, Math.max(0, currentY));
+  applyMobileHeaderOffsetDOM(boundedOffset, maxOffset);
 }
 
 export function updateMobileHeaderOnScroll() {
   const currentY = getCurrentScrollY();
 
-  // Aplica apenas no layout mobile/tablet (< 1024px)
   if (window.innerWidth >= 1024) {
-    if (UI.mobileHeaderCollapsed) {
-      setMobileHeaderCollapsed(false, currentY);
+    if (UI.mobileHeaderOffset !== 0 || UI.mobileHeaderCollapsed) {
+      measureAndApplyHeaderBounds();
     }
     lastMobileScrollY = currentY;
-    minScrollYWhileOpen = currentY;
-    maxScrollYWhileCollapsed = currentY;
     return;
   }
 
-  const now = performance.now();
-  const stepDelta = currentY - lastMobileScrollY;
-  lastMobileScrollY = currentY;
-
-  // Durante a transição de altura do header, apenas sincroniza as referências para evitar efeito sanfona/piscada
-  if (now < mobileHeaderLockUntil) {
-    minScrollYWhileOpen = currentY;
-    maxScrollYWhileCollapsed = currentY;
-    return;
-  }
-
-  // No topo da página, sempre exibe as duas primeiras linhas completas
-  if (currentY <= 20) {
-    if (UI.mobileHeaderCollapsed) {
-      setMobileHeaderCollapsed(false, currentY);
-    } else {
-      minScrollYWhileOpen = currentY;
-    }
+  const maxOffset = Math.max(0, cachedTopRowsHeight);
+  if (maxOffset <= 0) {
+    lastMobileScrollY = currentY;
     return;
   }
 
   const docEl = document.documentElement;
   const maxScroll = Math.max(0, (docEl ? docEl.scrollHeight : 0) - window.innerHeight);
+  const deltaY = currentY - lastMobileScrollY;
+  lastMobileScrollY = currentY;
 
-  // Ignora o repique elástico (overscroll bounce) ao bater no final da página no iOS/Android
-  if (maxScroll > 0 && currentY >= maxScroll - 8 && stepDelta < 0) {
+  if (currentY <= 0) {
+    if (UI.mobileHeaderOffset !== 0) {
+      applyMobileHeaderOffsetDOM(0, maxOffset);
+    }
     return;
   }
 
-  if (!UI.mobileHeaderCollapsed) {
-    // Rastreia o menor Y (ponto mais alto) atingido enquanto aberto
-    if (currentY < minScrollYWhileOpen) {
-      minScrollYWhileOpen = currentY;
-    }
-    const downDistance = currentY - minScrollYWhileOpen;
-    // Histerese progressiva: recolhe apenas após um gesto intencional de descida (>= 44px e além de 68px do topo)
-    if (downDistance >= 44 && currentY > 68 && maxScroll > 160) {
-      setMobileHeaderCollapsed(true, currentY);
-    }
-  } else {
-    // Rastreia o maior Y (ponto mais baixo) atingido enquanto recolhido
-    if (currentY > maxScrollYWhileCollapsed) {
-      maxScrollYWhileCollapsed = currentY;
-    }
-    const upDistance = maxScrollYWhileCollapsed - currentY;
-    // Reexibe com suavidade após gesto intencional de subida (>= 28px)
-    if (upDistance >= 28) {
-      setMobileHeaderCollapsed(false, currentY);
-    }
+  // Ignora o repique elástico (overscroll bounce) ao bater no final da página no iOS/Android
+  if (maxScroll > 0 && currentY >= maxScroll - 2 && deltaY < 0) {
+    return;
+  }
+
+  if (Math.abs(deltaY) < 0.1) return;
+
+  // Movimento 1:1 pixel a pixel atrelado ao dedo (limitado também a currentY perto do topo)
+  const nextOffset = Math.max(0, Math.min(maxOffset, currentY, (UI.mobileHeaderOffset || 0) + deltaY));
+  if (Math.abs(nextOffset - (UI.mobileHeaderOffset || 0)) >= 0.1) {
+    applyMobileHeaderOffsetDOM(nextOffset, maxOffset);
   }
 }
 

@@ -1,8 +1,8 @@
 // ============================================================================
-// AgiControl v1.2.0 — Orquestrador Principal (renderApp, Eventos & Bootstrap)
+// AgiControl v1.2.1 — Orquestrador Principal (renderApp, Eventos & Bootstrap)
 // ============================================================================
-import { APP_VERSION, renderAgiControlLogoSVG } from './config.js?v=1.2.0';
-import { escapeHTML, formatYMShort } from './utils.js?v=1.2.0';
+import { APP_VERSION, renderAgiControlLogoSVG } from './config.js?v=1.2.1';
+import { escapeHTML, formatYMShort } from './utils.js?v=1.2.1';
 import {
   UI,
   session,
@@ -12,19 +12,20 @@ import {
   isFinanceModule,
   isPayablesMode,
   getActiveContextEntityId,
+  syncMobileHeaderLayout,
   updateMobileHeaderOnScroll,
   updateNavTabsScrollArrows
-} from './state.js?v=1.2.0';
-import { computePortfolio } from './engine-loans.js?v=1.2.0';
-import { computeFinanceOverview } from './engine-finance.js?v=1.2.0';
-import { initFirebaseEngine } from './firebase-sync.js?v=1.2.0';
+} from './state.js?v=1.2.1';
+import { computePortfolio } from './engine-loans.js?v=1.2.1';
+import { computeFinanceOverview } from './engine-finance.js?v=1.2.1';
+import { initFirebaseEngine } from './firebase-sync.js?v=1.2.1';
 import {
   renderDashboardTab,
   renderClientsTab,
   renderScheduleTab,
   renderReportsTab,
   renderSimulatorTab
-} from './ui-loans.js?v=1.2.0';
+} from './ui-loans.js?v=1.2.1';
 import {
   renderFinanceDashboardTab,
   renderFinanceTransactionsTab,
@@ -32,7 +33,7 @@ import {
   renderFinanceBudgetTab,
   renderFinanceCategoriesTab,
   renderFinanceReportsTab
-} from './ui-finance.js?v=1.2.0';
+} from './ui-finance.js?v=1.2.1';
 import {
   renderCloudStatusPill,
   renderBackupTab,
@@ -40,24 +41,19 @@ import {
   renderCloudSecurityTab,
   renderModals,
   renderAuthScreenHTML
-} from './ui-shared.js?v=1.2.0';
-import { attachGlobalActions } from './actions.js?v=1.2.0';
+} from './ui-shared.js?v=1.2.1';
+import { attachGlobalActions } from './actions.js?v=1.2.1';
 
 attachGlobalActions();
 registerRenderCallback(renderApp, renderAuthScreenHTML);
 
 // Listeners Globais de Scroll, Redimensionamento, Virada de Dia, Tecla Esc e Proteção de Saída
-let mobileScrollTicking = false;
 window.addEventListener('scroll', () => {
-  if (mobileScrollTicking) return;
-  mobileScrollTicking = true;
-  requestAnimationFrame(() => {
-    updateMobileHeaderOnScroll();
-    mobileScrollTicking = false;
-  });
+  updateMobileHeaderOnScroll();
 }, { passive: true });
 
 window.addEventListener('resize', () => {
+  syncMobileHeaderLayout();
   updateMobileHeaderOnScroll();
   updateNavTabsScrollArrows();
 }, { passive: true });
@@ -293,13 +289,14 @@ export function renderApp() {
     : 'border-teal-600 text-teal-700 dark:border-teal-400 dark:text-teal-300';
 
   root.innerHTML = `
-    <!-- TOPO FIXO RESPONSIVO: LIMPO NO MOBILE (LOGO + "+ NOVO" + MENU ☰) & COMPLETO NO DESKTOP -->
-    <header id="app-main-header" class="sticky top-0 z-30 bg-white/[0.98] dark:bg-slate-900/[0.98] lg:bg-white/95 lg:dark:bg-slate-900/95 lg:backdrop-blur-md border-b border-slate-200/80 dark:border-slate-800">
-      <div
-        id="mobile-collapsible-top-rows"
-        class="mobile-header-collapsible ${UI.mobileHeaderCollapsed ? 'is-collapsed' : ''}"
-      >
-        <div class="mobile-header-collapsible-inner">
+    <!-- TOPO RESPONSIVO: CAMADA SOBREPOSTA 1:1 NO MOBILE (< lg) & STICKY COMPLETO NO DESKTOP (lg+) -->
+    <header
+      id="app-main-header"
+      style="--mobile-header-offset: ${(UI.mobileHeaderOffset || 0).toFixed(2)}px;"
+      class="lg:sticky lg:top-0 z-30 bg-white/[0.98] dark:bg-slate-900/[0.98] lg:bg-white/95 lg:dark:bg-slate-900/95 backdrop-blur-md border-b border-slate-200/80 dark:border-slate-800 shadow-2xs lg:shadow-none"
+    >
+      <div id="mobile-collapsible-top-rows">
+        <div>
           <!-- FAIXA 1 -->
           <div class="w-full max-w-[1760px] mx-auto px-3 sm:px-6 xl:px-8 py-2.5 flex items-center justify-between gap-2.5 flex-nowrap">
             <!-- Esquerda: Emblema Vetorial + Nome AgiControl (shrink-0 p/ jamais cortar!) + Seletor de Módulo Desktop -->
@@ -583,6 +580,7 @@ export function renderApp() {
         ` : ''}
       </div>
     </header>
+    <div id="app-main-spacer" aria-hidden="true"></div>
 
     <!-- CONTEÚDO PRINCIPAL -->
     <main class="flex-1 w-full max-w-[1760px] mx-auto px-3 sm:px-6 xl:px-8 py-4 sm:py-6 pb-10 space-y-5">
@@ -693,7 +691,11 @@ export function renderApp() {
     }
   }
 
-  requestAnimationFrame(updateNavTabsScrollArrows);
+  syncMobileHeaderLayout();
+  requestAnimationFrame(() => {
+    syncMobileHeaderLayout();
+    updateNavTabsScrollArrows();
+  });
 }
 
 // ============================================================================
