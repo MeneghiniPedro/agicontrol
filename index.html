@@ -9,13 +9,15 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
-  <!-- Tailwind CSS via CDN -->
-  <script src="https://cdn.tailwindcss.com"></script>
-  <!-- Ícones Lucide via CDN -->
-  <script src="https://unpkg.com/lucide@latest"></script>
-  <!-- Gerador Nativo de PDF A4 Vetorial (Funciona em Google Sites e iframes isolados) -->
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.8.2/jspdf.plugin.autotable.min.js"></script>
+  <meta name="referrer" content="strict-origin-when-cross-origin" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' https: data: blob:; script-src 'self' 'unsafe-inline' https://cdn.tailwindcss.com https://unpkg.com https://cdnjs.cloudflare.com https://www.gstatic.com https://apis.google.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https:; connect-src 'self' https://*.googleapis.com https://*.firebaseio.com wss://*.firebaseio.com https://*.gstatic.com;" />
+  <!-- Tailwind CSS via CDN (Versão Fixada 3.4.17) -->
+  <script src="https://cdn.tailwindcss.com/3.4.17"></script>
+  <!-- Ícones Lucide via CDN (Versão Fixada 0.469.0 — sem tag flutuante @latest) -->
+  <script src="https://unpkg.com/lucide@0.469.0/dist/umd/lucide.min.js" crossorigin="anonymous"></script>
+  <!-- Gerador Nativo de PDF A4 Vetorial (Versões Fixadas) -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.8.2/jspdf.plugin.autotable.min.js" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
   <script>
     tailwind.config = {
       darkMode: 'class',
@@ -141,15 +143,14 @@
       measurementId: "G-PDT055NX13"
     };
 
-    const DEFAULT_CLOUD_URL = "";
-    const GOOGLE_SCRIPT_URL = DEFAULT_CLOUD_URL;
-
     import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
     import {
       getAuth,
       onAuthStateChanged,
       signInWithEmailAndPassword,
       createUserWithEmailAndPassword,
+      sendPasswordResetEmail,
+      verifyBeforeUpdateEmail,
       signOut,
       updatePassword,
       deleteUser,
@@ -166,14 +167,49 @@
       updateDoc,
       deleteDoc,
       deleteField,
-      onSnapshot
+      onSnapshot,
+      writeBatch,
+      runTransaction
     } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
 
     const USERNAME_INTERNAL_DOMAIN = '@usuarios.gestaoemprestimos.app';
     const LOCAL_USER_CACHE_PREFIX = 'gestao_emp_fb_cache_v10_';
     const WELCOME_LOCAL_PREFIX = 'agicontrol_welcome_dismissed_v19_';
-    const LOCAL_URL_KEY = 'gestao_emprestimos_cloud_url_v2';
     const PBKDF2_ITERATIONS = 150000;
+    const FIRESTORE_INLINE_MAX_CHARS = 700000; // Particionamento automático em chunks acima de ~700 KB
+    const FIRESTORE_CHUNK_SIZE_CHARS = 650000;
+
+    function generateId(prefix = 'id_') {
+      const safePrefix = String(prefix || 'id_').replace(/[^a-zA-Z0-9_-]/g, '');
+      if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+        return `${safePrefix}${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+      }
+      if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+        const arr = new Uint32Array(3);
+        crypto.getRandomValues(arr);
+        return `${safePrefix}${Date.now().toString(36)}_${arr[0].toString(36)}${arr[1].toString(36)}`;
+      }
+      return `${safePrefix}${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+    }
+
+    function sanitizeSafeId(rawId, fallbackPrefix = 'id_') {
+      const str = String(rawId ?? '').trim();
+      if (/^[a-zA-Z0-9_.:-]{1,80}$/.test(str)) {
+        return str;
+      }
+      const cleaned = str.replace(/[^a-zA-Z0-9_.-]/g, '_').slice(0, 64);
+      return cleaned.length >= 2 ? cleaned : generateId(fallbackPrefix);
+    }
+
+    function isInternalSyntheticEmail(email) {
+      return Boolean(email && String(email).toLowerCase().endsWith(USERNAME_INTERNAL_DOMAIN));
+    }
+
+    function isValidRealEmail(email) {
+      const s = String(email || '').trim().toLowerCase();
+      if (!s || isInternalSyntheticEmail(s)) return false;
+      return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(s);
+    }
 
     // Mapa reverso Windows-1252 (0x80..0x9F) para recuperar bytes originais quando UTF-8 foi lido como Latin1/CP1252
     const CP1252_UNICODE_TO_BYTE = {
@@ -340,8 +376,8 @@
 
     // ============================================================================
     // ESTADO INICIAL LIMPO (ZERO DADOS PESSOAIS NO CÓDIGO-FONTE PÚBLICO)
-    // Os clientes, valores e parcelas existem exclusivamente dentro do cofre
-    // criptografado (AES-256-GCM) e só entram em memória após a Senha Mestra.
+    // Dados sincronizados por usuário autenticado no Cloud Firestore (Security Rules)
+    // e suporte nativo a backups locais criptografados com AES-256-GCM (.vault.json).
     // ============================================================================
     function renderAgiControlLogoSVG(sizeClasses = 'w-9 h-9') {
       return `
@@ -452,7 +488,7 @@
 
       const accounts = Array.isArray(rawFin.accounts)
         ? rawFin.accounts.map((a, idx) => ({
-            id: a.id || `acc_${idx + 1}`,
+            id: sanitizeSafeId(a.id || `acc_${idx + 1}`, 'acc_'),
             name: a.name || `Conta ${idx + 1}`,
             institution: a.institution || '',
             accountType: ['checking', 'savings', 'cash', 'investment', 'card'].includes(a.accountType)
@@ -471,7 +507,7 @@
 
       const categories = Array.isArray(rawFin.categories)
         ? rawFin.categories.map((c, idx) => ({
-            id: c.id || `cat_${idx + 1}`,
+            id: sanitizeSafeId(c.id || `cat_${idx + 1}`, 'cat_'),
             name: c.name || `Categoria ${idx + 1}`,
             kind: c.kind === 'income' ? 'income' : 'expense',
             color: COLOR_THEMES[c.color] ? c.color : (c.kind === 'income' ? 'emerald' : 'teal')
@@ -487,7 +523,7 @@
                 : fallbackTodayISO;
             const subType = ['regular', 'refund', 'adjustment'].includes(t.subType) ? t.subType : 'regular';
             return {
-              id: t.id || `tx_${idx + 1}`,
+              id: sanitizeSafeId(t.id || `tx_${idx + 1}`, 'tx_'),
               kind,
               subType,
               date: dt,
@@ -502,9 +538,9 @@
                   : subType === 'refund'
                   ? 'Estorno / Reembolso'
                   : 'Lançamento'),
-              accountId: t.accountId || (accounts[0]?.id || ''),
-              toAccountId: kind === 'transfer' ? (t.toAccountId || '') : '',
-              categoryId: kind === 'transfer' ? '' : (t.categoryId || ''),
+              accountId: t.accountId ? sanitizeSafeId(t.accountId, 'acc_') : (accounts[0]?.id || ''),
+              toAccountId: kind === 'transfer' && t.toAccountId ? sanitizeSafeId(t.toAccountId, 'acc_') : '',
+              categoryId: kind === 'transfer' || !t.categoryId ? '' : sanitizeSafeId(t.categoryId, 'cat_'),
               status: t.status === 'pending' ? 'pending' : 'paid',
               fitid: t.fitid ? String(t.fitid).trim() : '',
               source: t.source || 'manual',
@@ -526,7 +562,7 @@
           }
           const fixedExpenses = Array.isArray(bVal.fixedExpenses)
             ? bVal.fixedExpenses.map((fe, idx) => ({
-                id: fe.id || `fix_${ymKey}_${idx + 1}`,
+                id: sanitizeSafeId(fe.id || `fix_${ymKey}_${idx + 1}`, 'fix_'),
                 name: fe.name || 'Gasto Fixo',
                 amount: Math.max(0, round2(Number(fe.amount) || 0)),
                 categoryId: fe.categoryId || '',
@@ -545,7 +581,7 @@
         widgets = rawFin.dashboardWidgets
           .filter((w) => w && FIN_WIDGET_CATALOG[w.type])
           .map((w, idx) => ({
-            id: w.id || `w_${w.type}_${idx}`,
+            id: sanitizeSafeId(w.id || `w_${w.type}_${idx}`, 'w_'),
             type: w.type,
             title: w.title || FIN_WIDGET_CATALOG[w.type].title,
             enabled: w.enabled !== false,
@@ -597,6 +633,7 @@
     function createInitialPortfolioState() {
       return {
         version: 3,
+        revision: 0,
         people: [],
         loans: [],
         creditors: [],
@@ -607,169 +644,9 @@
       };
     }
 
-    // Código Google Apps Script V4 Blindado (GitHub Pages Ready):
-    // Exige Token SHA-256 derivado da Senha Mestra em todas as leituras (doGet) e gravações (doPost),
-    // armazena apenas o envelope criptografado AES-256-GCM em blocos ilimitados e migra dados V3 automaticamente.
-    const APPS_SCRIPT_TEMPLATE = `// BANCO DE DADOS BLINDADO NA NUVEM V4 — GESTAO DE EMPRESTIMOS (GITHUB PAGES & E2EE)
-// Protegido por Token Criptografico (SHA-256) + Envelope AES-256-GCM no navegador.
-// Ninguem consegue ler ou sobrescrever seus dados na URL /exec sem a sua Senha Mestra!
-
-var META_KEY = 'GESTAO_EMPRESTIMOS_V3_META';
-var CHUNK_PREFIX = 'GESTAO_EMPRESTIMOS_V3_CHUNK_';
-var PROP_KEY_V2 = 'GESTAO_EMPRESTIMOS_PORTFOLIO_V2';
-var AUTH_HASH_KEY = 'GESTAO_EMPRESTIMOS_V4_AUTH_HASH';
-var CHUNK_SIZE = 7500;
-
-function sha256Hex(str) {
-  var digest = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, str, Utilities.Charset.UTF_8);
-  var out = [];
-  for (var i = 0; i < digest.length; i++) {
-    var b = (digest[i] < 0 ? digest[i] + 256 : digest[i]).toString(16);
-    out.push(b.length === 1 ? '0' + b : b);
-  }
-  return out.join('');
-}
-
-function verifyToken(clientToken, allowFirstBind) {
-  var props = PropertiesService.getScriptProperties();
-  var savedHash = props.getProperty(AUTH_HASH_KEY) || '';
-  var token = String(clientToken || '').trim();
-
-  if (!savedHash) {
-    // Primeiro vinculo de seguranca (cofre novo ou migracao V3 -> V4)
-    if (allowFirstBind && token.length >= 32) {
-      props.setProperty(AUTH_HASH_KEY, sha256Hex(token));
-      return { ok: true, boundNow: true };
-    }
-    // Permite leitura unica inicial apenas enquanto ainda nao vinculado para o app migrar p/ AES-256
-    return { ok: !allowFirstBind, legacyOpen: true };
-  }
-
-  if (!token) return { ok: false };
-  return { ok: sha256Hex(token) === savedHash };
-}
-
-function readStoredPayload() {
-  var props = PropertiesService.getScriptProperties();
-  var metaRaw = props.getProperty(META_KEY);
-  if (metaRaw) {
-    try {
-      var meta = JSON.parse(metaRaw);
-      var parts = [];
-      for (var i = 0; i < meta.chunks; i++) {
-        parts.push(props.getProperty(CHUNK_PREFIX + i) || '');
-      }
-      var joined = parts.join('');
-      if (joined) return joined;
-    } catch (err) {}
-  }
-  return props.getProperty(PROP_KEY_V2) || '';
-}
-
-function writeStoredPayload(body) {
-  var props = PropertiesService.getScriptProperties();
-  var totalChunks = Math.ceil(body.length / CHUNK_SIZE) || 1;
-  var payloadMap = {};
-  for (var i = 0; i < totalChunks; i++) {
-    payloadMap[CHUNK_PREFIX + i] = body.substr(i * CHUNK_SIZE, CHUNK_SIZE);
-  }
-  payloadMap[META_KEY] = JSON.stringify({
-    chunks: totalChunks,
-    length: body.length,
-    savedAt: new Date().toISOString()
-  });
-  props.setProperties(payloadMap, false);
-}
-
-function formatResponse(jsonStr, e) {
-  var cb = (e && e.parameter && e.parameter.callback) ? String(e.parameter.callback).replace(/[^a-zA-Z0-9_]/g, '') : '';
-  if (cb) {
-    return ContentService.createTextOutput(cb + '(' + jsonStr + ');')
-      .setMimeType(ContentService.MimeType.JAVASCRIPT);
-  }
-  return ContentService.createTextOutput(jsonStr)
-    .setMimeType(ContentService.MimeType.JSON);
-}
-
-function doGet(e) {
-  var token = (e && e.parameter && e.parameter.token) ? String(e.parameter.token) : '';
-  var auth = verifyToken(token, false);
-  if (!auth.ok) {
-    return formatResponse(JSON.stringify({ ok: false, unauthorized: true, error: 'Acesso negado: Senha/Token invalido.' }), e);
-  }
-  var raw = readStoredPayload();
-  var output = raw ? raw : JSON.stringify({ empty: true, version: 4 });
-  return formatResponse(output, e);
-}
-
-function doPost(e) {
-  var lock = LockService.getScriptLock();
-  lock.waitLock(15000);
-  try {
-    var body = (e && e.postData && e.postData.contents) ? e.postData.contents : '';
-    if (!body && e && e.parameter && e.parameter.payload) {
-      body = e.parameter.payload;
-    }
-    if (!body) {
-      return formatResponse(JSON.stringify({ ok: false, error: 'Payload vazio' }), e);
-    }
-
-    var parsed;
-    try {
-      parsed = JSON.parse(body);
-    } catch (err) {
-      return formatResponse(JSON.stringify({ ok: false, error: 'JSON malformado' }), e);
-    }
-
-    var incomingToken = (parsed && parsed._authToken) ? String(parsed._authToken) : ((e && e.parameter && e.parameter.token) ? String(e.parameter.token) : '');
-    var auth = verifyToken(incomingToken, true);
-
-    if (!auth.ok) {
-      return formatResponse(JSON.stringify({ ok: false, unauthorized: true, error: 'Gravacao bloqueada: Token invalido.' }), e);
-    }
-
-    // Rotacao de Senha Mestra autorizada pelo token anterior
-    if (parsed && parsed._rotateToToken && String(parsed._rotateToToken).length >= 32) {
-      PropertiesService.getScriptProperties().setProperty(AUTH_HASH_KEY, sha256Hex(String(parsed._rotateToToken)));
-    }
-
-    // Remove credenciais de transporte antes de persistir somente o envelope criptografado AES-256-GCM
-    if (parsed && typeof parsed === 'object') {
-      delete parsed._authToken;
-      delete parsed._rotateToToken;
-      body = JSON.stringify(parsed);
-    }
-
-    writeStoredPayload(body);
-    try {
-      var ss = SpreadsheetApp.getActiveSpreadsheet();
-      if (ss) {
-        var sheet = ss.getSheetByName('Backup_Carteira_Cifrado') || ss.insertSheet('Backup_Carteira_Cifrado');
-        sheet.getRange('A1').setValue('Ultima Gravacao Criptografada (AES-256-GCM)');
-        sheet.getRange('B1').setValue(new Date());
-        sheet.getRange('A2').setValue(body.substr(0, 49000));
-      }
-    } catch (ignore) {}
-
-    return formatResponse(JSON.stringify({ ok: true, v: 4, savedAt: new Date().toISOString() }), e);
-  } finally {
-    lock.releaseLock();
-  }
-}`;
-
     // ============================================================================
     // ESTADO DE INTERFACE E DADOS
     // ============================================================================
-    function resolveInitialCloudUrl() {
-      const embedded = (DEFAULT_CLOUD_URL || GOOGLE_SCRIPT_URL || '').trim();
-      if (embedded) return embedded;
-      try {
-        return (localStorage.getItem(LOCAL_URL_KEY) || '').trim();
-      } catch {
-        return '';
-      }
-    }
-
     const UI = {
       darkMode: window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches,
       appModule: 'loans', // 'loans' (Empréstimos) | 'finance' (Controle Financeiro)
@@ -784,9 +661,11 @@ function doPost(e) {
       // Autenticação Multi-Usuários Firebase & Controle de Permissão (user vs admin)
       authInitializing: true,
       vaultUnlocked: false,
-      authMode: 'login', // 'login' | 'register'
+      authMode: 'login', // 'login' | 'register' | 'reset'
       currentUserUid: '',
       currentUsername: '',
+      currentUserEmail: '',
+      hasRecoveryEmail: false,
       currentUserRole: 'user', // 'user' | 'admin'
       vaultBusy: false,
       vaultError: '',
@@ -845,12 +724,12 @@ function doPost(e) {
       simStartDate: '2027-01-10',
 
       // Sincronização na Nuvem
-      syncMode: 'none', // 'gas' | 'firebase' | 'local'
-      syncStatus: 'connecting', // 'connecting' | 'synced' | 'saving' | 'error' | 'unconfigured'
+      syncMode: 'none', // 'firebase' | 'local'
+      syncStatus: 'connecting', // 'connecting' | 'synced' | 'saving' | 'error' | 'conflict'
       syncMessage: 'Conectando...',
       lastSyncedTime: '',
-      runtimeGasUrl: resolveInitialCloudUrl(),
-      cloudDiag: null, // { status: 'ok'|'error'|'warn'|'loading', title: '', message: '', tips: [] }
+      lastStorageBytes: 0,
+      lastStorageChunks: 0,
 
       // Recolhimento dinâmico das duas primeiras linhas do cabeçalho no mobile ao rolar para baixo
       mobileHeaderCollapsed: false,
@@ -903,6 +782,8 @@ function doPost(e) {
     let userRoleUnsubscribe = null;
     let isSavingInProgress = false;
     let pendingSaveQueue = null;
+    let remoteSyncConfirmed = false;
+    let lastKnownRemoteRevision = 0;
 
     function isCurrentUserAdmin() {
       return Boolean(UI.vaultUnlocked && UI.currentUserRole === 'admin');
@@ -1262,9 +1143,10 @@ function doPost(e) {
     function normalizeContractRecord(l, defaultColor = 'teal') {
       const instArr = Array.isArray(l.installments) ? l.installments : [];
       const fallbackPmt = Number(l.installmentValue) || (instArr[0]?.amount || 0);
+      const safeLoanId = sanitizeSafeId(l.id, 'loan_');
       return {
-        id: l.id,
-        personId: l.personId,
+        id: safeLoanId,
+        personId: sanitizeSafeId(l.personId, 'p_'),
         name: l.name || 'Empréstimo',
         principal: Number(l.principal) || 0,
         installmentValue: Number(l.installmentValue) || 0,
@@ -1286,7 +1168,7 @@ function doPost(e) {
             ? Number(inst.scheduledAmount)
             : (fallbackPmt > 0 && inst.paid ? fallbackPmt : amt);
           return {
-            id: inst.id || `inst_${l.id}_${idx + 1}`,
+            id: sanitizeSafeId(inst.id || `inst_${safeLoanId}_${idx + 1}`, 'inst_'),
             number: Number(inst.number) || (idx + 1),
             ym: inst.ym || String(inst.dueDate || '2026-04-10').slice(0, 7),
             dueDate: inst.dueDate || `${inst.ym || '2026-04'}-10`,
@@ -1302,7 +1184,7 @@ function doPost(e) {
 
     function normalizeEntityRecord(p, fallbackName = 'Cliente', defaultColor = 'teal') {
       return {
-        id: p.id,
+        id: sanitizeSafeId(p.id, 'p_'),
         name: p.name || fallbackName,
         phone: p.phone || '',
         document: p.document || '',
@@ -1320,6 +1202,7 @@ function doPost(e) {
         const rawPayables = Array.isArray(raw.payables) ? raw.payables : [];
         return {
           version: 3,
+          revision: Math.max(0, Math.floor(Number(raw.revision) || 0)),
           people: raw.people.map((p) => normalizeEntityRecord(p, 'Cliente', 'teal')),
           loans: raw.loans.map((l) => normalizeContractRecord(l, 'teal')),
           creditors: rawCreditors.map((c) => normalizeEntityRecord(c, 'Banco / Credor', 'indigo')),
@@ -1565,32 +1448,41 @@ function doPost(e) {
     function mapFirebaseAuthError(err, mode = 'login') {
       const code = String(err?.code || '');
       if (code === 'auth/email-already-in-use') {
-        return 'Este nome de usuário já está em uso. Escolha outro nome ou clique em "Entrar".';
+        return mode === 'register'
+          ? 'Este e-mail ou nome de usuário já está em uso. Tente outro ou clique em "Entrar".'
+          : 'Este endereço de e-mail já está vinculado a outra conta.';
       }
       if (
         code === 'auth/invalid-credential' ||
         code === 'auth/wrong-password' ||
         code === 'auth/user-not-found'
       ) {
-        return 'Nome de usuário ou senha incorretos.';
+        return mode === 'reset'
+          ? 'Não encontramos uma conta com este e-mail de recuperação.'
+          : 'Usuário/e-mail ou senha incorretos.';
       }
       if (code === 'auth/weak-password') {
         return 'A senha deve ter pelo menos 6 caracteres.';
       }
       if (code === 'auth/invalid-email') {
-        return 'Nome de usuário inválido. Use apenas letras, números, ponto, traço ou underline (mín. 3 caracteres).';
+        return mode === 'reset' || mode === 'register'
+          ? 'Informe um endereço de e-mail válido (ex: nome@dominio.com).'
+          : 'Usuário ou e-mail inválido. Use letras, números, ponto, traço ou underline (mín. 3 caracteres) ou seu e-mail.';
       }
       if (code === 'auth/too-many-requests') {
         return 'Muitas tentativas seguidas. Aguarde alguns instantes e tente novamente.';
       }
       if (code === 'auth/operation-not-allowed') {
-        return 'O método de login por E-mail/Senha ainda não foi ativado no console do Firebase (Authentication → Sign-in method).';
+        return 'Esta operação requer habilitação no console do Firebase (Authentication → Settings / Sign-in method).';
       }
       if (code === 'auth/unauthorized-domain') {
         return 'Domínio atual ainda não autorizado no Firebase Authentication → Settings → Domínios autorizados.';
       }
       if (code === 'auth/network-request-failed') {
         return 'Falha de conexão com a internet ao comunicar com o Firebase.';
+      }
+      if (mode === 'reset') {
+        return `Não foi possível enviar o e-mail de redefinição (${code || 'verifique o endereço'}).`;
       }
       return mode === 'register'
         ? `Não foi possível concluir o cadastro (${code || 'erro desconhecido'}).`
@@ -1621,8 +1513,12 @@ function doPost(e) {
           UI.authInitializing = false;
           UI.vaultUnlocked = false;
           UI.vaultBusy = false;
+          remoteSyncConfirmed = false;
+          lastKnownRemoteRevision = 0;
           UI.currentUserUid = '';
           UI.currentUsername = '';
+          UI.currentUserEmail = '';
+          UI.hasRecoveryEmail = false;
           UI.currentUserRole = 'user';
           UI.userPasswordNotice = null;
           UI.adminUsersList = [];
@@ -1651,10 +1547,114 @@ function doPost(e) {
       ]);
     }
 
+    function buildLightweightPortfolioStats(stateObj, approxBytes = 0, chunksCount = 0) {
+      const s = stateObj || {};
+      const fin = s.finance || {};
+      return {
+        peopleCount: Array.isArray(s.people) ? s.people.length : 0,
+        loansCount: Array.isArray(s.loans) ? s.loans.length : 0,
+        creditorsCount: Array.isArray(s.creditors) ? s.creditors.length : 0,
+        payablesCount: Array.isArray(s.payables) ? s.payables.length : 0,
+        finAccountsCount: Array.isArray(fin.accounts) ? fin.accounts.length : 0,
+        finTxCount: Array.isArray(fin.transactions) ? fin.transactions.length : 0,
+        approxBytes: Math.max(0, Number(approxBytes) || 0),
+        chunksCount: Math.max(0, Number(chunksCount) || 0),
+        revision: Math.max(0, Number(s.revision) || 0),
+        updatedAt: s.updatedAt || new Date().toISOString(),
+        lastAction: String(s.lastAction || '').slice(0, 120)
+      };
+    }
+
+    async function syncOwnProfileStatsQuietly(stateObj, approxBytes = 0, chunksCount = 0) {
+      if (!firestoreUserDocRef || !firestoreUser) return;
+      try {
+        const stats = buildLightweightPortfolioStats(stateObj, approxBytes, chunksCount);
+        const realEmail = isValidRealEmail(firestoreUser.email) ? firestoreUser.email : '';
+        const patch = {
+          portfolioStats: stats,
+          hasRecoveryEmail: Boolean(realEmail),
+          updatedAt: new Date().toISOString()
+        };
+        if (realEmail) patch.recoveryEmail = realEmail;
+        await updateDoc(firestoreUserDocRef, patch);
+      } catch (err) {
+        console.warn('Aviso ao atualizar resumo leve de estatísticas do perfil:', err);
+      }
+    }
+
+    async function readPortfolioFromFirestore(uid, portSnap) {
+      if (!portSnap || !portSnap.exists()) return null;
+      const pData = portSnap.data() || {};
+      let rawJsonStr = '';
+
+      if (pData.isChunked && Number(pData.chunksCount) > 0) {
+        const totalChunks = Number(pData.chunksCount) || 0;
+        const chunkPromises = [];
+        for (let i = 0; i < totalChunks; i++) {
+          chunkPromises.push(getDoc(doc(firestoreDb, 'portfolios', uid, 'chunks', `chunk_${i}`)));
+        }
+        const chunkSnaps = await withTimeout(Promise.all(chunkPromises), 12000, 'CHUNKS_READ_TIMEOUT');
+        const parts = chunkSnaps.map((cs, idx) => {
+          if (!cs.exists()) throw new Error(`MISSING_CHUNK_${idx}`);
+          return String(cs.data()?.data || '');
+        });
+        rawJsonStr = parts.join('');
+        UI.lastStorageChunks = totalChunks;
+      } else if (typeof pData.payloadJSON === 'string') {
+        rawJsonStr = pData.payloadJSON;
+        UI.lastStorageChunks = 0;
+      } else {
+        const normDirect = normalizeOrMigrateState(pData);
+        if (normDirect) {
+          normDirect.revision = Math.max(normDirect.revision || 0, Number(pData.revision) || 0);
+        }
+        return normDirect;
+      }
+
+      UI.lastStorageBytes = new Blob([rawJsonStr]).size;
+      const parsedRaw = JSON.parse(rawJsonStr);
+      const norm = normalizeOrMigrateState(parsedRaw);
+      if (norm) {
+        norm.revision = Math.max(norm.revision || 0, Number(pData.revision) || 0);
+      }
+      return norm;
+    }
+
+    async function deletePortfolioAndChunks(targetUid) {
+      if (!firestoreDb || !targetUid) return;
+      try {
+        const chunksCol = collection(firestoreDb, 'portfolios', targetUid, 'chunks');
+        const chunksSnap = await getDocs(chunksCol);
+        if (!chunksSnap.empty) {
+          const batch = writeBatch(firestoreDb);
+          chunksSnap.forEach((cDoc) => batch.delete(cDoc.ref));
+          await batch.commit();
+        }
+      } catch (ignore) {
+        // Se for Admin excluindo outro usuário, Admin não lê chunks alheios por privacidade;
+        // tenta apagar índices padrão chunk_0..chunk_19 diretamente com delete permitido
+        if (targetUid !== UI.currentUserUid) {
+          try {
+            const batch = writeBatch(firestoreDb);
+            for (let i = 0; i < 20; i++) {
+              batch.delete(doc(firestoreDb, 'portfolios', targetUid, 'chunks', `chunk_${i}`));
+            }
+            await batch.commit();
+          } catch (ign2) {}
+        }
+      }
+      await deleteDoc(doc(firestoreDb, 'portfolios', targetUid));
+    }
+
     async function attachAuthenticatedUserSession(user) {
       firestoreUser = user;
       const uid = user.uid;
+      remoteSyncConfirmed = false;
+      lastKnownRemoteRevision = 0;
+
       UI.currentUserUid = uid;
+      UI.currentUserEmail = isValidRealEmail(user.email) ? user.email : '';
+      UI.hasRecoveryEmail = Boolean(UI.currentUserEmail);
       UI.syncMode = 'firebase';
       UI.syncStatus = 'connecting';
       UI.syncMessage = 'Carregando sua conta...';
@@ -1666,13 +1666,15 @@ function doPost(e) {
         firestoreUserDocRef = doc(firestoreDb, 'users', uid);
         firestorePortfolioRef = doc(firestoreDb, 'portfolios', uid);
 
-        // 1. Garante que o documento de perfil users/{uid} exista (todo novo usuário nasce com role: 'user')
+        // 1. Garante que o documento de perfil users/{uid} exista (todo novo usuário nasce com role: 'user' e sem adminSecret)
         let userSnap = await withTimeout(getDoc(firestoreUserDocRef), 8000, 'USER_DOC_TIMEOUT');
         if (!userSnap.exists()) {
           const newProfile = {
             username: fallbackUsername,
             usernameLower: normalizeUsernameSlug(fallbackUsername),
             role: 'user',
+            hasRecoveryEmail: Boolean(UI.currentUserEmail),
+            ...(UI.currentUserEmail ? { recoveryEmail: UI.currentUserEmail } : {}),
             createdAt: new Date().toISOString(),
             updatedAt: new Date().toISOString()
           };
@@ -1704,7 +1706,7 @@ function doPost(e) {
           UI.activeTab = 'dashboard';
         }
 
-        // 2. Carrega cache local imediatamente se disponível e busca atualização na nuvem com timeout
+        // 2. Carrega cache local imediatamente se disponível e busca atualização real na nuvem
         if (cachedUserPortfolio) {
           appState = cachedUserPortfolio;
           ensureValidSelections();
@@ -1714,25 +1716,43 @@ function doPost(e) {
 
         const portSnap = await withTimeout(getDoc(firestorePortfolioRef), 8000, 'PORTFOLIO_DOC_TIMEOUT');
         if (!portSnap.exists()) {
-          const emptyInitial = cachedUserPortfolio || createInitialPortfolioState();
+          const emptyInitial = {
+            ...(cachedUserPortfolio || createInitialPortfolioState()),
+            revision: 1
+          };
           appState = emptyInitial;
+          const initJson = JSON.stringify(emptyInitial);
+          UI.lastStorageBytes = new Blob([initJson]).size;
+          UI.lastStorageChunks = 0;
+
           await withTimeout(
             setDoc(firestorePortfolioRef, {
               ownerUid: uid,
-              payloadJSON: JSON.stringify(emptyInitial),
+              revision: 1,
+              isChunked: false,
+              chunksCount: 0,
+              approxBytes: UI.lastStorageBytes,
+              payloadJSON: initJson,
               updatedAt: emptyInitial.updatedAt,
               lastAction: cachedUserPortfolio ? 'Cache restaurado na nuvem' : 'Conta criada — carteira em branco'
             }),
             8000,
             'PORTFOLIO_CREATE_TIMEOUT'
           );
+          remoteSyncConfirmed = true;
+          lastKnownRemoteRevision = 1;
           saveUserLocalCache(uid, emptyInitial);
+          syncOwnProfileStatsQuietly(emptyInitial, UI.lastStorageBytes, 0);
         } else {
-          const pData = portSnap.data();
-          const parsedRaw = pData?.payloadJSON ? JSON.parse(pData.payloadJSON) : pData;
-          const norm = normalizeOrMigrateState(parsedRaw);
+          const norm = await readPortfolioFromFirestore(uid, portSnap);
           appState = norm || cachedUserPortfolio || createInitialPortfolioState();
+          remoteSyncConfirmed = true;
+          lastKnownRemoteRevision = Math.max(0, Number(appState.revision) || Number(portSnap.data()?.revision) || 0);
+          appState.revision = lastKnownRemoteRevision;
           saveUserLocalCache(uid, appState);
+          if (!profileData.portfolioStats) {
+            syncOwnProfileStatsQuietly(appState, UI.lastStorageBytes, UI.lastStorageChunks);
+          }
         }
 
         const preferredMod = profileData.preferredStartModule === 'finance'
@@ -1770,17 +1790,20 @@ function doPost(e) {
       } catch (err) {
         console.error('Aviso ao sincronizar sessão com Firestore:', err);
         pendingRegistrationUsername = '';
-        // Libera a interface sem travar: se houver cache local deste usuário, abre com ele; senão entra com estado inicial e avisa
+        // IMPORTANTE (DAT-02): remoteSyncConfirmed permanece FALSE!
+        // Libera visualização do cache local se houver, mas bloqueia sobrescrita destrutiva da nuvem até confirmar leitura remota
+        remoteSyncConfirmed = false;
         if (!UI.currentUsername) UI.currentUsername = fallbackUsername;
         if (cachedUserPortfolio) {
           appState = cachedUserPortfolio;
+          lastKnownRemoteRevision = Math.max(0, Number(cachedUserPortfolio.revision) || 0);
         }
         ensureValidSelections();
         UI.authInitializing = false;
         UI.vaultUnlocked = true;
         UI.vaultBusy = false;
         UI.syncStatus = 'error';
-        UI.syncMessage = 'Reconectando...';
+        UI.syncMessage = 'Modo leitura (reconectando...)';
       }
 
       try {
@@ -1797,7 +1820,8 @@ function doPost(e) {
         } catch (ignore) {}
       }
 
-        // 3. Escuta em tempo real mudanças no perfil (promoção/rebaixamento Admin e avisos de senha)
+      // 3. Escuta em tempo real mudanças no perfil (promoção/rebaixamento Admin e avisos de senha)
+      if (firestoreUserDocRef) {
         userRoleUnsubscribe = onSnapshot(
           firestoreUserDocRef,
           (snap) => {
@@ -1829,17 +1853,27 @@ function doPost(e) {
           },
           (err) => console.warn('Aviso listener perfil:', err)
         );
+      }
 
-        // 4. Escuta em tempo real mudanças na carteira desse usuário entre celular e PC
+      // 4. Escuta em tempo real mudanças na carteira desse usuário entre celular e PC
+      if (firestorePortfolioRef) {
         portfolioUnsubscribe = onSnapshot(
           firestorePortfolioRef,
-          (docSnap) => {
-            if (!docSnap.exists() || isSavingInProgress) return;
-            const rawDoc = docSnap.data();
+          async (docSnap) => {
+            if (isSavingInProgress) return;
+            if (!docSnap.exists()) return;
+            const rawDoc = docSnap.data() || {};
+            const incomingRev = Math.max(0, Number(rawDoc.revision) || 0);
+            // Evita reprocessar eco idêntico da própria gravação já aplicada localmente
+            if (remoteSyncConfirmed && incomingRev > 0 && incomingRev === lastKnownRemoteRevision && UI.syncStatus === 'synced') {
+              return;
+            }
             try {
-              const parsed = rawDoc?.payloadJSON ? JSON.parse(rawDoc.payloadJSON) : rawDoc;
-              const norm = normalizeOrMigrateState(parsed);
+              const norm = await readPortfolioFromFirestore(uid, docSnap);
               if (norm) {
+                remoteSyncConfirmed = true;
+                lastKnownRemoteRevision = Math.max(incomingRev, Number(norm.revision) || 0);
+                norm.revision = lastKnownRemoteRevision;
                 appState = norm;
                 saveUserLocalCache(uid, appState);
                 ensureValidSelections();
@@ -1859,6 +1893,7 @@ function doPost(e) {
             renderApp();
           }
         );
+      }
     }
 
     // Validação da Chave Secreta de Admin diretamente nas Regras do Firestore (system_secrets/admin_key)
@@ -1871,8 +1906,6 @@ function doPost(e) {
         throw new Error('EMPTY_SECRET');
       }
 
-      // 1) Envia role: 'admin' + adminSecret. As Security Rules do Firestore conferem internamente
-      // com get(.../system_secrets/admin_key).data.secret. Se estiver errada, o Firebase nega com permission-denied!
       await updateDoc(firestoreUserDocRef, {
         role: 'admin',
         adminSecret: cleanSecret,
@@ -1880,70 +1913,66 @@ function doPost(e) {
         updatedAt: new Date().toISOString()
       });
 
-      // 2) Como o usuário agora JÁ É admin no banco, limpamos imediatamente o campo adminSecret do documento dele
-      // para que a chave secreta jamais fique gravada no documento do perfil!
-      try {
-        await updateDoc(firestoreUserDocRef, {
-          adminSecret: deleteField()
-        });
-      } catch (ignore) {}
+      // Limpa imediatamente o campo adminSecret com tentativa de retry caso a rede oscile (SEC-04)
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          await updateDoc(firestoreUserDocRef, { adminSecret: deleteField() });
+          break;
+        } catch {
+          await new Promise((r) => setTimeout(r, 400));
+        }
+      }
 
       UI.currentUserRole = 'admin';
     }
 
     // ============================================================================
-    // CONEXÃO OPCIONAL SECUNDÁRIA COM GOOGLE APPS SCRIPT (EXCLUSIVO ADMIN)
+    // PERSISTÊNCIA TRANSACIONAL COM ANTI-SOBRESCRITA (OCC) E PARTICIONAMENTO > 1 MiB
     // ============================================================================
-    function validateAndClassifyCloudUrl(rawUrl) {
-      const cleaned = String(rawUrl || '').trim().replace(/^["']+|["']+$/g, '');
-      if (!cleaned) {
-        return {
-          valid: false,
-          title: 'URL secundária em branco',
-          message: 'Sua carteira já está salva automaticamente no Firebase Firestore! O Apps Script abaixo é apenas opcional.',
-          tips: ['Não é necessário configurar Apps Script quando o Firebase já está ativo.']
-        };
-      }
-      if (cleaned.startsWith('https://script.google.com/') && cleaned.includes('/s/') && !cleaned.endsWith('/dev')) {
-        return { valid: true, kind: 'gas', url: cleaned.split('?')[0] };
-      }
-      return {
-        valid: false,
-        title: 'Formato de URL não reconhecido',
-        message: 'A URL opcional do Google Apps Script deve terminar em /exec.',
-        tips: ['Lembre-se: seus dados principais já estão salvos em tempo real no Firebase Firestore.']
-      };
-    }
-
-    async function loadFromGoogleAppsScript(url, showFeedback = false) {
-      if (!isCurrentUserAdmin()) return false;
-      showToast('Sua nuvem principal agora é o Firebase Firestore (sincronizada automaticamente)!', 'info');
-      return true;
-    }
-
-    async function saveToGoogleAppsScript(url, stateToSave, actionDescription) {
-      if (!isCurrentUserAdmin()) return false;
-      return true;
-    }
-
-    async function persistState(nextState, actionDescription, toastMessage = 'Alteração salva na nuvem!') {
+    async function persistState(nextState, actionDescription, toastMessage = 'Alteração salva na nuvem!', forceOverwriteConflict = false) {
       if (!UI.vaultUnlocked || !firestoreUser || !firestorePortfolioRef) {
         showToast('Faça login na sua conta antes de salvar alterações.', 'error');
         return;
       }
 
-      const updated = {
-        ...nextState,
-        version: 3,
-        updatedAt: new Date().toISOString(),
-        lastAction: actionDescription
-      };
-      appState = updated;
-      saveUserLocalCache(firestoreUser.uid, updated);
-      ensureValidSelections();
+      // Trava crítica anti-perda de dados (DAT-02): se a carga inicial caiu em timeout, tenta sincronizar primeiro antes de permitir gravação!
+      if (!remoteSyncConfirmed && !forceOverwriteConflict) {
+        try {
+          UI.syncStatus = 'connecting';
+          UI.syncMessage = 'Verificando nuvem...';
+          renderApp();
+          const checkSnap = await withTimeout(getDoc(firestorePortfolioRef), 7000, 'PRE_SAVE_CHECK_TIMEOUT');
+          if (checkSnap.exists()) {
+            const remoteState = await readPortfolioFromFirestore(firestoreUser.uid, checkSnap);
+            const remoteRev = Math.max(0, Number(checkSnap.data()?.revision) || Number(remoteState?.revision) || 0);
+            if (remoteRev > lastKnownRemoteRevision) {
+              remoteSyncConfirmed = true;
+              lastKnownRemoteRevision = remoteRev;
+              if (remoteState) {
+                appState = remoteState;
+                saveUserLocalCache(firestoreUser.uid, appState);
+                ensureValidSelections();
+              }
+              UI.syncStatus = 'synced';
+              UI.syncMessage = 'Sincronizado da nuvem';
+              renderApp();
+              showToast('Sua carteira existente na nuvem foi carregada para evitar perda de dados! Repita a alteração desejada.', 'info');
+              return;
+            }
+          }
+          remoteSyncConfirmed = true;
+        } catch (preErr) {
+          console.error('Bloqueio protetivo: sem confirmação da carteira remota:', preErr);
+          UI.syncStatus = 'error';
+          UI.syncMessage = 'Sem conexão confirmada';
+          renderApp();
+          showToast('Conexão instável: gravação pausada para não sobrescrever seus dados na nuvem. Clique em Reconectar.', 'error');
+          return;
+        }
+      }
 
       if (isSavingInProgress) {
-        pendingSaveQueue = { state: updated, desc: actionDescription, toast: toastMessage };
+        pendingSaveQueue = { state: nextState, desc: actionDescription, toast: toastMessage, force: forceOverwriteConflict };
         renderApp();
         return;
       }
@@ -1952,15 +1981,103 @@ function doPost(e) {
       UI.syncMode = 'firebase';
       UI.syncStatus = 'saving';
       UI.syncMessage = 'Salvando...';
+
+      const baseRevision = lastKnownRemoteRevision;
+      const nextRevision = baseRevision + 1;
+      const updated = {
+        ...nextState,
+        version: 3,
+        revision: nextRevision,
+        updatedAt: new Date().toISOString(),
+        lastAction: actionDescription
+      };
+
+      appState = updated;
+      ensureValidSelections();
       renderApp();
 
       try {
-        await setDoc(firestorePortfolioRef, {
-          ownerUid: firestoreUser.uid,
-          payloadJSON: JSON.stringify(updated),
-          updatedAt: updated.updatedAt,
-          lastAction: updated.lastAction
-        });
+        const serialized = JSON.stringify(updated);
+        const approxBytes = new Blob([serialized]).size;
+        const needsChunking = serialized.length > FIRESTORE_INLINE_MAX_CHARS;
+
+        if (!needsChunking) {
+          // Gravação atômica via Transação Firestore verificando revisão contra sobrescrita concorrente (PC vs Celular)
+          await runTransaction(firestoreDb, async (tx) => {
+            const remoteDoc = await tx.get(firestorePortfolioRef);
+            if (remoteDoc.exists() && !forceOverwriteConflict) {
+              const rData = remoteDoc.data() || {};
+              const rRev = Math.max(0, Number(rData.revision) || 0);
+              if (rRev > baseRevision) {
+                const conflictErr = new Error('REVISION_CONFLICT');
+                conflictErr.remoteRevision = rRev;
+                throw conflictErr;
+              }
+            }
+            tx.set(firestorePortfolioRef, {
+              ownerUid: firestoreUser.uid,
+              revision: nextRevision,
+              isChunked: false,
+              chunksCount: 0,
+              approxBytes,
+              payloadJSON: serialized,
+              updatedAt: updated.updatedAt,
+              lastAction: updated.lastAction
+            });
+          });
+          UI.lastStorageChunks = 0;
+        } else {
+          // Carteira extensa (> 700 KB / > 1 MiB): verifica revisão remota e grava blocos atômicos via writeBatch (DAT-01)
+          const remoteSnap = await getDoc(firestorePortfolioRef);
+          const prevChunksCount = remoteSnap.exists() ? (Number(remoteSnap.data()?.chunksCount) || 0) : 0;
+          if (remoteSnap.exists() && !forceOverwriteConflict) {
+            const rRev = Math.max(0, Number(remoteSnap.data()?.revision) || 0);
+            if (rRev > baseRevision) {
+              const conflictErr = new Error('REVISION_CONFLICT');
+              conflictErr.remoteRevision = rRev;
+              throw conflictErr;
+            }
+          }
+
+          const totalChunks = Math.ceil(serialized.length / FIRESTORE_CHUNK_SIZE_CHARS);
+          const batch = writeBatch(firestoreDb);
+
+          for (let i = 0; i < totalChunks; i++) {
+            const slice = serialized.slice(i * FIRESTORE_CHUNK_SIZE_CHARS, (i + 1) * FIRESTORE_CHUNK_SIZE_CHARS);
+            const chunkRef = doc(firestoreDb, 'portfolios', firestoreUser.uid, 'chunks', `chunk_${i}`);
+            batch.set(chunkRef, {
+              index: i,
+              revision: nextRevision,
+              data: slice,
+              updatedAt: updated.updatedAt
+            });
+          }
+          // Remove eventuais blocos excedentes antigos se a carteira encolheu após exclusão em massa
+          for (let oldIdx = totalChunks; oldIdx < prevChunksCount; oldIdx++) {
+            batch.delete(doc(firestoreDb, 'portfolios', firestoreUser.uid, 'chunks', `chunk_${oldIdx}`));
+          }
+
+          batch.set(firestorePortfolioRef, {
+            ownerUid: firestoreUser.uid,
+            revision: nextRevision,
+            isChunked: true,
+            chunksCount: totalChunks,
+            approxBytes,
+            payloadJSON: '',
+            updatedAt: updated.updatedAt,
+            lastAction: updated.lastAction
+          });
+
+          await batch.commit();
+          UI.lastStorageChunks = totalChunks;
+        }
+
+        remoteSyncConfirmed = true;
+        lastKnownRemoteRevision = nextRevision;
+        UI.lastStorageBytes = approxBytes;
+        saveUserLocalCache(firestoreUser.uid, updated);
+        syncOwnProfileStatsQuietly(updated, approxBytes, UI.lastStorageChunks);
+
         isSavingInProgress = false;
         UI.syncStatus = 'synced';
         UI.lastSyncedTime = formatDateTimeBR(updated.updatedAt);
@@ -1971,11 +2088,32 @@ function doPost(e) {
         if (pendingSaveQueue) {
           const next = pendingSaveQueue;
           pendingSaveQueue = null;
-          await persistState(next.state, next.desc, next.toast);
+          await persistState(next.state, next.desc, next.toast, Boolean(next.force));
         }
       } catch (err) {
-        console.error('Erro ao salvar no Firestore:', err);
         isSavingInProgress = false;
+
+        if (err && err.message === 'REVISION_CONFLICT') {
+          console.warn('Conflito de revisão detectado entre dispositivos:', err);
+          UI.syncStatus = 'conflict';
+          UI.syncMessage = 'Atualizado em outro aparelho';
+          const draftSnapshot = updated;
+          UI.confirmModal = {
+            title: 'Alteração detectada em outro dispositivo!',
+            message: 'Sua conta recebeu uma atualização mais recente em outro celular ou computador enquanto esta tela estava aberta. Para evitar apagar lançamentos feitos lá, escolha se deseja carregar a versão mais nova da nuvem (recomendado) ou forçar a gravação desta tela.',
+            confirmLabel: 'Carregar versão da nuvem (Seguro)',
+            onConfirm: async () => {
+              UI.confirmModal = null;
+              await window.AppActions.syncNow();
+            }
+          };
+          // Mantém opção manual caso queira salvar backup JSON da tela atual antes de recarregar
+          saveUserLocalCache(firestoreUser.uid, draftSnapshot);
+          renderApp();
+          return;
+        }
+
+        console.error('Erro ao salvar no Firestore:', err);
         UI.syncStatus = 'error';
         UI.syncMessage = 'Erro ao salvar';
         renderApp();
@@ -2481,7 +2619,7 @@ function doPost(e) {
         description = description.replace(/\s+/g, ' ').trim().slice(0, 160);
 
         items.push({
-          tempId: `ofx_${idx}_${Date.now()}`,
+          tempId: generateId(`ofx_${idx}_`),
           kind: numAmt >= 0 ? 'income' : 'expense',
           subType: 'regular',
           amount: round2(Math.abs(numAmt)),
@@ -3311,14 +3449,15 @@ function doPost(e) {
         const y2 = cy + r * Math.sin(endRad);
         const largeArc = sweep > 180 ? 1 : 0;
         const color = palette[idx % palette.length];
-        const safeLabel = escapeHTML(sl.name).replace(/'/g, "\\'");
+        const safeKind = kind === 'income' ? 'income' : 'expense';
+        const dataAttrs = `data-pie-kind="${safeKind}" data-pie-name="${escapeHTML(sl.name)}" data-pie-total="${Number(sl.total) || 0}" data-pie-pct="${(Number(sl.pct) || 0).toFixed(1)}" onclick="AppActions.inspectFinPieFromEl(this)"`;
 
         if (slices.length === 1 || sweep >= 359.95) {
-          return `<circle cx="${cx}" cy="${cy}" r="${r}" fill="${color}" class="cursor-pointer transition-opacity hover:opacity-90" onclick="AppActions.inspectFinPie('${kind}', '${safeLabel}', ${sl.total}, ${sl.pct.toFixed(1)})"><title>${escapeHTML(sl.name)}: ${formatBRL(sl.total)} (${formatPct(sl.pct, 1)})</title></circle>`;
+          return `<circle cx="${cx}" cy="${cy}" r="${r}" fill="${color}" class="cursor-pointer transition-opacity hover:opacity-90" ${dataAttrs}><title>${escapeHTML(sl.name)}: ${formatBRL(sl.total)} (${formatPct(sl.pct, 1)})</title></circle>`;
         }
 
         const pathD = `M ${cx} ${cy} L ${x1.toFixed(2)} ${y1.toFixed(2)} A ${r} ${r} 0 ${largeArc} 1 ${x2.toFixed(2)} ${y2.toFixed(2)} Z`;
-        return `<path d="${pathD}" fill="${color}" stroke="#ffffff" stroke-width="1.4" class="cursor-pointer transition-opacity hover:opacity-85" onclick="AppActions.inspectFinPie('${kind}', '${safeLabel}', ${sl.total}, ${sl.pct.toFixed(1)})"><title>${escapeHTML(sl.name)}: ${formatBRL(sl.total)} (${formatPct(sl.pct, 1)})</title></path>`;
+        return `<path d="${pathD}" fill="${color}" stroke="#ffffff" stroke-width="1.4" class="cursor-pointer transition-opacity hover:opacity-85" ${dataAttrs}><title>${escapeHTML(sl.name)}: ${formatBRL(sl.total)} (${formatPct(sl.pct, 1)})</title></path>`;
       });
 
       const inspected = UI.finHoveredPieSlice && UI.finHoveredPieSlice.kind === kind ? UI.finHoveredPieSlice : null;
@@ -4581,7 +4720,7 @@ function doPost(e) {
 
         const isCreate = UI.personModal.mode === 'create';
         const prefix = isPay ? 'bank_' : 'p_';
-        const entityId = isCreate ? `${prefix}${Date.now()}` : UI.personModal.data.id;
+        const entityId = isCreate ? generateId(prefix) : sanitizeSafeId(UI.personModal.data.id, prefix);
         const entityObj = {
           id: entityId,
           name,
@@ -5043,7 +5182,7 @@ function doPost(e) {
             showToast(isPay ? 'Digite o nome do banco/instituição.' : 'Digite o nome da nova pessoa.', 'error');
             return;
           }
-          entityId = `${isPay ? 'bank_' : 'p_'}${Date.now()}`;
+          entityId = generateId(isPay ? 'bank_' : 'p_');
           curEntities.push({
             id: entityId,
             name: newEntityName,
@@ -5056,7 +5195,7 @@ function doPost(e) {
         }
 
         const isCreate = UI.loanModal.mode === 'create';
-        const loanId = isCreate ? `${isPay ? 'pay_' : 'loan_'}${Date.now()}` : UI.loanModal.data.id;
+        const loanId = isCreate ? generateId(isPay ? 'pay_' : 'loan_') : sanitizeSafeId(UI.loanModal.data.id, isPay ? 'pay_' : 'loan_');
         const existingLoan = !isCreate ? curContracts.find((l) => l.id === loanId) : null;
         const dueDay = Number(startDate.split('-')[2]) || 10;
 
@@ -5666,16 +5805,19 @@ function doPost(e) {
         UI.syncMessage = 'Sincronizando...';
         renderApp();
         try {
-          const snap = await getDoc(firestorePortfolioRef);
+          const snap = await withTimeout(getDoc(firestorePortfolioRef), 10000, 'SYNC_NOW_TIMEOUT');
           if (snap.exists()) {
-            const pData = snap.data();
-            const parsedRaw = pData?.payloadJSON ? JSON.parse(pData.payloadJSON) : pData;
-            const norm = normalizeOrMigrateState(parsedRaw);
+            const norm = await readPortfolioFromFirestore(firestoreUser.uid, snap);
             if (norm) {
+              remoteSyncConfirmed = true;
+              lastKnownRemoteRevision = Math.max(0, Number(norm.revision) || Number(snap.data()?.revision) || 0);
+              norm.revision = lastKnownRemoteRevision;
               appState = norm;
               saveUserLocalCache(firestoreUser.uid, appState);
               ensureValidSelections();
             }
+          } else {
+            remoteSyncConfirmed = true;
           }
           UI.syncStatus = 'synced';
           UI.lastSyncedTime = formatDateTimeBR(appState.updatedAt);
@@ -5685,13 +5827,14 @@ function doPost(e) {
         } catch (err) {
           console.error('Erro syncNow:', err);
           UI.syncStatus = 'error';
+          UI.syncMessage = 'Falha de conexão';
           renderApp();
           showToast('Falha ao sincronizar com o Firebase.', 'error');
         }
       },
 
       switchAuthMode(mode) {
-        UI.authMode = mode === 'register' ? 'register' : 'login';
+        UI.authMode = ['login', 'register', 'reset'].includes(mode) ? mode : 'login';
         UI.vaultError = '';
         UI.vaultNotice = '';
         renderApp();
@@ -5699,45 +5842,27 @@ function doPost(e) {
 
       toggleVaultShowPass() {
         const curUser = document.getElementById('auth-username-input')?.value || '';
+        const curEmail = document.getElementById('auth-email-input')?.value || '';
         const curPass = document.getElementById('auth-pass-input')?.value || '';
         const curConf = document.getElementById('auth-pass-confirm')?.value || '';
         UI.vaultShowPass = !UI.vaultShowPass;
         renderApp();
         const uEl = document.getElementById('auth-username-input');
+        const eEl = document.getElementById('auth-email-input');
         const pEl = document.getElementById('auth-pass-input');
         const cEl = document.getElementById('auth-pass-confirm');
         if (uEl) uEl.value = curUser;
+        if (eEl) eEl.value = curEmail;
         if (pEl) pEl.value = curPass;
         if (cEl) cEl.value = curConf;
       },
 
-      async submitAuthForm(e) {
+      async submitPasswordResetForm(e) {
         if (e) e.preventDefault();
-        const rawUsername = (document.getElementById('auth-username-input')?.value || '').trim();
-        const password = (document.getElementById('auth-pass-input')?.value || '').trim();
-        const confirmPass = (document.getElementById('auth-pass-confirm')?.value || '').trim();
-
-        const cleanSlug = normalizeUsernameSlug(rawUsername).replace(/[^a-z0-9._-]/g, '');
-        if (cleanSlug.length < 3) {
-          UI.vaultError = 'O nome de usuário deve ter pelo menos 3 letras ou números (sem espaços).';
-          renderApp();
-          return;
-        }
-        if (password.length < 6) {
-          UI.vaultError = 'A senha deve ter pelo menos 6 caracteres.';
-          renderApp();
-          return;
-        }
-
-        if (UI.authMode === 'register' && password !== confirmPass) {
-          UI.vaultError = 'A confirmação de senha não confere. Digite as duas senhas iguais.';
-          renderApp();
-          return;
-        }
-
-        const firebaseEmail = usernameToFirebaseEmail(rawUsername);
-        if (!firebaseEmail) {
-          UI.vaultError = 'Informe um nome de usuário válido.';
+        const rawEmail = (document.getElementById('auth-reset-email-input')?.value || '').trim().toLowerCase();
+        if (!isValidRealEmail(rawEmail)) {
+          UI.vaultError = 'Digite um endereço de e-mail válido cadastrado como e-mail de recuperação da sua conta.';
+          UI.vaultNotice = '';
           renderApp();
           return;
         }
@@ -5748,19 +5873,164 @@ function doPost(e) {
         renderApp();
 
         try {
-          if (UI.authMode === 'register') {
+          await sendPasswordResetEmail(firestoreAuth, rawEmail);
+          UI.vaultBusy = false;
+          UI.authMode = 'login';
+          UI.vaultNotice = `Link de redefinição enviado para ${rawEmail}! Verifique sua caixa de entrada e a pasta de Spam.`;
+          renderApp();
+        } catch (err) {
+          console.error('Erro ao enviar recuperação de senha:', err);
+          UI.vaultBusy = false;
+          UI.vaultError = mapFirebaseAuthError(err, 'reset');
+          renderApp();
+        }
+      },
+
+      async submitLinkRecoveryEmail(e) {
+        if (e) e.preventDefault();
+        if (!firestoreUser || !firestoreUser.email) return;
+
+        const newEmail = (document.getElementById('acc-recovery-email-input')?.value || '').trim().toLowerCase();
+        const curPass = (document.getElementById('acc-recovery-pass-input')?.value || '').trim();
+
+        if (!isValidRealEmail(newEmail)) {
+          UI.accountMsg = { type: 'error', text: 'Informe um e-mail real válido (ex: seuemail@gmail.com).' };
+          renderApp();
+          return;
+        }
+        if (!curPass) {
+          UI.accountMsg = { type: 'error', text: 'Informe sua senha atual para confirmar a vinculação do e-mail.' };
+          renderApp();
+          return;
+        }
+
+        UI.accountBusy = true;
+        UI.accountMsg = null;
+        renderApp();
+
+        try {
+          const cred = EmailAuthProvider.credential(firestoreUser.email, curPass);
+          await reauthenticateWithCredential(firestoreUser, cred);
+          await verifyBeforeUpdateEmail(firestoreUser, newEmail);
+          if (firestoreUserDocRef) {
+            try {
+              await updateDoc(firestoreUserDocRef, {
+                pendingRecoveryEmail: newEmail,
+                updatedAt: new Date().toISOString()
+              });
+            } catch (ignore) {}
+          }
+          UI.accountBusy = false;
+          UI.accountMsg = {
+            type: 'ok',
+            text: `Enviamos um link de confirmação para ${newEmail}! Assim que você clicar no link recebido no e-mail, ele passará a valer para login e recuperação ("Esqueci minha senha").`
+          };
+          renderApp();
+        } catch (err) {
+          console.error('Erro ao vincular e-mail de recuperação:', err);
+          UI.accountBusy = false;
+          const code = String(err?.code || '');
+          if (code === 'auth/wrong-password' || code === 'auth/invalid-credential') {
+            UI.accountMsg = { type: 'error', text: 'Senha atual incorreta. Verifique e tente novamente.' };
+          } else {
+            UI.accountMsg = { type: 'error', text: mapFirebaseAuthError(err, 'login') };
+          }
+          renderApp();
+        }
+      },
+
+      async submitAuthForm(e) {
+        if (e) e.preventDefault();
+        if (UI.authMode === 'reset') {
+          return window.AppActions.submitPasswordResetForm(e);
+        }
+
+        const rawUsername = (document.getElementById('auth-username-input')?.value || '').trim();
+        const rawRegEmail = (document.getElementById('auth-email-input')?.value || '').trim().toLowerCase();
+        const password = (document.getElementById('auth-pass-input')?.value || '').trim();
+        const confirmPass = (document.getElementById('auth-pass-confirm')?.value || '').trim();
+
+        if (UI.authMode === 'register') {
+          // Validação estrita no cadastro para impedir colisões silenciosas de nomes (SEC-05)
+          if (!/^[a-zA-Z0-9._-]{3,30}$/.test(rawUsername)) {
+            UI.vaultError = 'No cadastro, o nome de usuário deve ter de 3 a 30 caracteres usando apenas letras sem acento, números, ponto (.), traço (-) ou underline (_), sem espaços.';
+            renderApp();
+            return;
+          }
+          if (rawRegEmail && !isValidRealEmail(rawRegEmail)) {
+            UI.vaultError = 'O e-mail de recuperação informado é inválido. Corrija o e-mail ou deixe em branco caso prefira vincular depois.';
+            renderApp();
+            return;
+          }
+          if (password.length < 6) {
+            UI.vaultError = 'A senha deve ter pelo menos 6 caracteres.';
+            renderApp();
+            return;
+          }
+          if (password !== confirmPass) {
+            UI.vaultError = 'A confirmação de senha não confere. Digite as duas senhas iguais.';
+            renderApp();
+            return;
+          }
+
+          const firebaseEmail = rawRegEmail || usernameToFirebaseEmail(rawUsername);
+          UI.vaultBusy = true;
+          UI.vaultError = '';
+          UI.vaultNotice = '';
+          renderApp();
+
+          try {
             pendingRegistrationUsername = rawUsername;
             await createUserWithEmailAndPassword(firestoreAuth, firebaseEmail, password);
-            showToast(`Bem-vindo(a), ${rawUsername}! Sua conta foi criada em branco.`, 'success');
-          } else {
-            await signInWithEmailAndPassword(firestoreAuth, firebaseEmail, password);
-            showToast(`Bem-vindo(a) de volta!`, 'success');
+            showToast(
+              rawRegEmail
+                ? `Bem-vindo(a), ${rawUsername}! Use seu e-mail (${rawRegEmail}) para entrar ou recuperar senha.`
+                : `Bem-vindo(a), ${rawUsername}! Sua conta foi criada em branco.`,
+              'success'
+            );
+          } catch (err) {
+            console.error('Erro cadastro Firebase:', err);
+            pendingRegistrationUsername = '';
+            UI.vaultBusy = false;
+            UI.vaultError = mapFirebaseAuthError(err, 'register');
+            renderApp();
           }
+          return;
+        }
+
+        // Modo Login: aceita tanto Nome de Usuário (contas sintéticas) quanto E-mail real cadastrado
+        if (rawUsername.length < 3) {
+          UI.vaultError = 'Informe seu nome de usuário ou e-mail cadastrado.';
+          renderApp();
+          return;
+        }
+        if (password.length < 6) {
+          UI.vaultError = 'A senha deve ter pelo menos 6 caracteres.';
+          renderApp();
+          return;
+        }
+
+        const firebaseEmail = rawUsername.includes('@')
+          ? rawUsername.toLowerCase()
+          : usernameToFirebaseEmail(rawUsername);
+        if (!firebaseEmail) {
+          UI.vaultError = 'Informe um nome de usuário ou e-mail válido.';
+          renderApp();
+          return;
+        }
+
+        UI.vaultBusy = true;
+        UI.vaultError = '';
+        UI.vaultNotice = '';
+        renderApp();
+
+        try {
+          await signInWithEmailAndPassword(firestoreAuth, firebaseEmail, password);
+          showToast('Bem-vindo(a) de volta!', 'success');
         } catch (err) {
-          console.error('Erro autenticação Firebase:', err);
-          pendingRegistrationUsername = '';
+          console.error('Erro login Firebase:', err);
           UI.vaultBusy = false;
-          UI.vaultError = mapFirebaseAuthError(err, UI.authMode);
+          UI.vaultError = mapFirebaseAuthError(err, 'login');
           renderApp();
         }
       },
@@ -5931,9 +6201,8 @@ function doPost(e) {
 
           // 3) Apaga exclusivamente a carteira (portfolios/{uid}) e o perfil (users/{uid}) do usuário logado no Firestore
           // (Preserva system_secrets/admin_key e todas as demais contas intactas!)
-          const myPortfolioDoc = doc(firestoreDb, 'portfolios', uid);
+          await deletePortfolioAndChunks(uid);
           const myUserDoc = doc(firestoreDb, 'users', uid);
-          await deleteDoc(myPortfolioDoc);
           await deleteDoc(myUserDoc);
 
           // 4) Exclui a conta no Firebase Authentication, liberando o nome de usuário para novo cadastro
@@ -6016,89 +6285,44 @@ function doPost(e) {
         renderApp();
 
         try {
-          const [usersSnap, portfoliosSnap] = await Promise.all([
-            withTimeout(getDocs(collection(firestoreDb, 'users')), 10000, 'ADMIN_USERS_TIMEOUT'),
-            withTimeout(getDocs(collection(firestoreDb, 'portfolios')), 10000, 'ADMIN_PORTFOLIOS_TIMEOUT')
-          ]);
-
-          const portfoliosMap = new Map();
-          portfoliosSnap.forEach((pDoc) => {
-            const raw = pDoc.data() || {};
-            let peopleCount = 0;
-            let loansCount = 0;
-            let creditorsCount = 0;
-            let payablesCount = 0;
-            try {
-              const parsed = raw.payloadJSON ? JSON.parse(raw.payloadJSON) : raw;
-              if (parsed && typeof parsed === 'object') {
-                peopleCount = Array.isArray(parsed.people) ? parsed.people.length : 0;
-                loansCount = Array.isArray(parsed.loans) ? parsed.loans.length : 0;
-                creditorsCount = Array.isArray(parsed.creditors) ? parsed.creditors.length : 0;
-                payablesCount = Array.isArray(parsed.payables) ? parsed.payables.length : 0;
-              }
-            } catch (ignore) {}
-            portfoliosMap.set(pDoc.id, {
-              exists: true,
-              peopleCount,
-              loansCount,
-              creditorsCount,
-              payablesCount,
-              updatedAt: raw.updatedAt || '',
-              lastAction: raw.lastAction || ''
-            });
-          });
+          // Privacidade Caminho A (SEC-01/SEC-04/DAT-01): consulta APENAS a coleção `users` (com portfolioStats leves),
+          // sem jamais baixar ou expor o conteúdo financeiro (`portfolios`) de terceiros!
+          const usersSnap = await withTimeout(getDocs(collection(firestoreDb, 'users')), 10000, 'ADMIN_USERS_TIMEOUT');
 
           const list = [];
-          const seenUids = new Set();
-
           usersSnap.forEach((uDoc) => {
-            const uid = uDoc.id;
-            seenUids.add(uid);
+            const uid = sanitizeSafeId(uDoc.id, 'uid_');
             const d = uDoc.data() || {};
-            const pStats = portfoliosMap.get(uid) || {
-              exists: false,
-              peopleCount: 0,
-              loansCount: 0,
-              creditorsCount: 0,
-              payablesCount: 0,
-              updatedAt: '',
-              lastAction: ''
+            const st = d.portfolioStats && typeof d.portfolioStats === 'object' ? d.portfolioStats : {};
+            const pStats = {
+              exists: Boolean(d.portfolioStats),
+              peopleCount: Number(st.peopleCount) || 0,
+              loansCount: Number(st.loansCount) || 0,
+              creditorsCount: Number(st.creditorsCount) || 0,
+              payablesCount: Number(st.payablesCount) || 0,
+              finAccountsCount: Number(st.finAccountsCount) || 0,
+              finTxCount: Number(st.finTxCount) || 0,
+              approxBytes: Number(st.approxBytes) || 0,
+              updatedAt: st.updatedAt || d.updatedAt || '',
+              lastAction: st.lastAction || ''
             };
             const uname = d.username || `usuario_${uid.slice(0, 6)}`;
             const slug = normalizeUsernameSlug(uname).replace(/[^a-z0-9._-]/g, '');
+            const authReferenceEmail = d.recoveryEmail || (slug.length >= 3 ? `${slug}${USERNAME_INTERNAL_DOMAIN}` : '');
             list.push({
               uid,
               hasUserDoc: true,
               username: uname,
-              internalEmail: slug.length >= 3 ? `${slug}${USERNAME_INTERNAL_DOMAIN}` : '',
+              hasRecoveryEmail: Boolean(d.hasRecoveryEmail || d.recoveryEmail),
+              internalEmail: authReferenceEmail,
               role: d.role === 'admin' ? 'admin' : 'user',
               createdAt: d.createdAt || '',
-              updatedAt: d.updatedAt || pStats.updatedAt || '',
+              updatedAt: pStats.updatedAt || d.updatedAt || '',
               mustChangePassword: Boolean(d.mustChangePassword),
               provisionalPasswordNote: d.provisionalPasswordNote || '',
               adminPasswordNotice: d.adminPasswordNotice || '',
               passwordNoticeUpdatedAt: d.passwordNoticeUpdatedAt || '',
               passwordNoticeBy: d.passwordNoticeBy || '',
-              portfolio: pStats
-            });
-          });
-
-          // Inclui também eventuais carteiras órfãs (sem doc em users/{uid}) para visibilidade total do Admin
-          portfoliosMap.forEach((pStats, uid) => {
-            if (seenUids.has(uid)) return;
-            list.push({
-              uid,
-              hasUserDoc: false,
-              username: `Carteira s/ Perfil (${uid.slice(0, 8)})`,
-              internalEmail: '',
-              role: 'user',
-              createdAt: '',
-              updatedAt: pStats.updatedAt || '',
-              mustChangePassword: false,
-              provisionalPasswordNote: '',
-              adminPasswordNotice: '',
-              passwordNoticeUpdatedAt: '',
-              passwordNoticeBy: '',
               portfolio: pStats
             });
           });
@@ -6123,7 +6347,7 @@ function doPost(e) {
           UI.adminUsersLoading = false;
           const code = String(err?.code || '');
           UI.adminUsersError = code === 'permission-denied'
-            ? 'Permissão negada pelo Firestore ao listar usuários. Confirme se publicou as novas Regras com isAdmin() em users e portfolios.'
+            ? 'Permissão negada pelo Firestore ao listar perfis em users. Confirme se publicou as Regras de Segurança atualizadas.'
             : 'Não foi possível carregar os usuários cadastrados no momento. Verifique sua conexão e tente novamente.';
           renderApp();
         }
@@ -6341,8 +6565,8 @@ function doPost(e) {
         renderApp();
 
         try {
-          // Apaga carteira (portfolios/{uid}) e perfil (users/{uid}) no Firestore
-          await deleteDoc(doc(firestoreDb, 'portfolios', modal.uid));
+          // Apaga carteira + eventuais chunks (portfolios/{uid}) e perfil (users/{uid}) no Firestore
+          await deletePortfolioAndChunks(modal.uid);
           await deleteDoc(doc(firestoreDb, 'users', modal.uid));
           removeUserLocalCache(modal.uid);
 
@@ -6487,6 +6711,17 @@ function doPost(e) {
         renderApp();
       },
 
+      inspectFinPieFromEl(el) {
+        if (!el || !el.dataset) return;
+        UI.finHoveredPieSlice = {
+          kind: el.dataset.pieKind === 'income' ? 'income' : 'expense',
+          name: el.dataset.pieName || 'Categoria',
+          amount: Number(el.dataset.pieTotal) || 0,
+          pct: Number(el.dataset.piePct) || 0
+        };
+        renderApp();
+      },
+
       // --- DASHBOARDS CUSTOMIZÁVEIS (REMOVER, INCLUIR, REORDENAR) ---
       openFinWidgetsModal() {
         ensureFinanceSeededOnAccess(appState);
@@ -6548,7 +6783,7 @@ function doPost(e) {
           nextWidgets = [
             ...list,
             {
-              id: `w_${type}_${Date.now()}`,
+              id: generateId(`w_${type}_`),
               type,
               title: meta.title,
               enabled: true,
@@ -6670,7 +6905,7 @@ function doPost(e) {
         }
 
         const isCreate = UI.finTxModal.mode === 'create';
-        const txId = isCreate ? `tx_${Date.now()}` : UI.finTxModal.data.id;
+        const txId = isCreate ? generateId('tx_') : sanitizeSafeId(UI.finTxModal.data.id, 'tx_');
         const txObj = {
           id: txId,
           kind,
@@ -6999,9 +7234,8 @@ function doPost(e) {
 
         ensureFinanceSeededOnAccess(appState);
         const fin = normalizeFinanceState(appState.finance, UI.todayISO);
-        const baseTs = Date.now();
         const importedTxs = chosen.map((it, idx) => ({
-          id: `tx_ofx_${baseTs}_${idx}`,
+          id: generateId(`tx_ofx_${idx}_`),
           kind: it.kind === 'income' ? 'income' : 'expense',
           subType: 'regular',
           date: it.date,
@@ -7079,7 +7313,7 @@ function doPost(e) {
         }
 
         const isCreate = UI.finAccountModal.mode === 'create';
-        const accId = isCreate ? `acc_${Date.now()}` : UI.finAccountModal.data.id;
+        const accId = isCreate ? generateId('acc_') : sanitizeSafeId(UI.finAccountModal.data.id, 'acc_');
         const accObj = {
           id: accId,
           name,
@@ -7214,7 +7448,7 @@ function doPost(e) {
         }
 
         const txObj = {
-          id: `tx_tr_${Date.now()}`,
+          id: generateId('tx_tr_'),
           kind: 'transfer',
           subType: 'regular',
           date: dateVal,
@@ -7316,7 +7550,7 @@ function doPost(e) {
         }
 
         const isCreate = UI.finFixedModal.mode === 'create';
-        const fixId = isCreate ? `fix_${ym}_${Date.now()}` : UI.finFixedModal.data.id;
+        const fixId = isCreate ? generateId(`fix_${ym}_`) : sanitizeSafeId(UI.finFixedModal.data.id, 'fix_');
         const fixObj = {
           id: fixId,
           name,
@@ -7361,7 +7595,7 @@ function doPost(e) {
           .filter((x) => !existingNames.has(x.name.toLowerCase()))
           .map((x, idx) => ({
             ...x,
-            id: `fix_${ym}_${Date.now()}_${idx}`,
+            id: generateId(`fix_${ym}_${idx}_`),
             launchedTxId: ''
           }));
         const mergedLimits = { ...(prevBudget.categoryLimits || {}), ...(curBudget.categoryLimits || {}) };
@@ -7396,7 +7630,7 @@ function doPost(e) {
           const maxDay = new Date(yNum, mNum, 0).getDate();
           const dayClamped = String(Math.min(fe.dueDay || 10, maxDay)).padStart(2, '0');
           const txDate = `${ym}-${dayClamped}`;
-          const newTxId = `tx_fix_${Date.now()}`;
+          const newTxId = generateId('tx_fix_');
 
           const txObj = {
             id: newTxId,
@@ -7522,7 +7756,7 @@ function doPost(e) {
         }
 
         const isCreate = UI.finCategoryModal.mode === 'create';
-        const catId = isCreate ? `cat_${kind}_${Date.now()}` : UI.finCategoryModal.data.id;
+        const catId = isCreate ? generateId(`cat_${kind}_`) : sanitizeSafeId(UI.finCategoryModal.data.id, 'cat_');
         const catObj = { id: catId, name, kind, color };
 
         const nextCats = isCreate
@@ -7610,11 +7844,6 @@ function doPost(e) {
           console.error('Erro ao gerar PDF financeiro:', err);
         }
         window.print();
-      },
-
-      copyAppsScriptCode() {
-        if (!isCurrentUserAdmin()) return;
-        copyTextToClipboard(APPS_SCRIPT_TEMPLATE, 'Código Code.gs V4 Blindado copiado!');
       },
 
       buildCleanEmbeddedHTMLString() {
@@ -9217,9 +9446,11 @@ function doPost(e) {
               </div>
 
               <div class="p-4 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/80 dark:border-emerald-800/70">
-                <span class="text-[11px] font-extrabold uppercase tracking-wider text-emerald-800 dark:text-emerald-300 block">Sincronização Automática</span>
-                <strong class="text-base font-extrabold ${isCloudSynced ? 'text-emerald-700 dark:text-emerald-300' : 'text-amber-600 dark:text-amber-400'} mt-1 block">${isCloudSynced ? 'Salvo na Nuvem' : 'Sincronizando...'}</strong>
-                <span class="text-[11px] text-emerald-800/80 dark:text-emerald-300/80 mt-0.5 block">Última atualização: ${escapeHTML(lastUpdateStr)}</span>
+                <span class="text-[11px] font-extrabold uppercase tracking-wider text-emerald-800 dark:text-emerald-300 block">Sincronização & Armazenamento</span>
+                <strong class="text-base font-extrabold ${isCloudSynced ? 'text-emerald-700 dark:text-emerald-300' : 'text-amber-600 dark:text-amber-400'} mt-1 block">${isCloudSynced ? `Salvo na Nuvem (Rev. #${appState.revision || 1})` : 'Sincronizando...'}</strong>
+                <span class="text-[11px] text-emerald-800/80 dark:text-emerald-300/80 mt-0.5 block">
+                  ${UI.lastStorageBytes > 0 ? `${(UI.lastStorageBytes / 1024).toFixed(1)} KB${UI.lastStorageChunks > 0 ? ` (${UI.lastStorageChunks} blocos escaláveis)` : ''} • ` : ''}${escapeHTML(lastUpdateStr)}
+                </span>
               </div>
             </div>
           </div>
@@ -10944,7 +11175,7 @@ function doPost(e) {
               <i data-lucide="key-round" class="w-4 h-4 text-amber-500 shrink-0 mt-0.5"></i>
               <div class="text-slate-600 dark:text-slate-300 leading-relaxed">
                 <strong class="text-slate-900 dark:text-white">Como funciona a integração Firestore + Firebase Auth no navegador:</strong>
-                Este painel gerencia em tempo real os perfis (<code>users</code>) e carteiras (<code>portfolios</code>) no Firestore. Por segurança nativa do SDK Web do Firebase (sem backend/Cloud Functions), senhas de terceiros não são sobrescritas diretamente no Auth pelo navegador — use o botão <strong>Aviso / Senha</strong> para registrar uma orientação/senha provisória que aparece para o usuário assim que ele entrar. Ao <strong>Excluir</strong> um usuário por aqui, os dados dele no Firestore são apagados na hora; caso deseje liberar o mesmo nome de usuário para novo cadastro, remova também o login correspondente na aba <em>Authentication → Users</em> do Console do Firebase (quando o próprio usuário exclui a própria conta em <em>Minha Conta</em>, o login já é liberado automaticamente).
+                Este painel gerencia os perfis (<code>users</code>) e métricas agregadas leves sem acessar os dados financeiros privados (<code>portfolios</code>) dos usuários. Por segurança nativa do SDK Web do Firebase (sem backend/Cloud Functions), senhas de terceiros não são sobrescritas diretamente no Auth pelo navegador — use o botão <strong>Aviso / Senha</strong> para registrar uma orientação/senha provisória que aparece para o usuário assim que ele entrar. Ao <strong>Excluir</strong> um usuário por aqui, os dados dele no Firestore são apagados na hora; caso deseje liberar o mesmo nome de usuário para novo cadastro, remova também o login correspondente na aba <em>Authentication → Users</em> do Console do Firebase (quando o próprio usuário exclui a própria conta em <em>Minha Conta</em>, o login já é liberado automaticamente).
               </div>
             </div>
           </div>
@@ -12016,7 +12247,58 @@ function doPost(e) {
                   </button>
                 </div>
 
-                <form onsubmit="AppActions.submitChangeAccountPassword(event)" class="space-y-3 pt-1 border-t border-slate-100 dark:border-slate-800">
+                <div class="space-y-2.5 pt-2 border-t border-slate-100 dark:border-slate-800">
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">E-mail de Login & Recuperação de Senha</span>
+                    <span class="px-2 py-0.5 rounded-full text-[10px] font-extrabold ${
+                      UI.hasRecoveryEmail
+                        ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
+                        : 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
+                    }">${UI.hasRecoveryEmail ? '✓ Ativo' : 'Não vinculado'}</span>
+                  </div>
+                  ${UI.hasRecoveryEmail ? `
+                    <p class="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
+                      E-mail ativo: <strong class="text-slate-900 dark:text-white">${escapeHTML(UI.currentUserEmail)}</strong>. Você pode usar este e-mail para entrar e para redefinir sua senha em <em>"Esqueci minha senha"</em>.
+                    </p>
+                  ` : `
+                    <p class="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                      Sua conta atual usa apenas login por nome de usuário. Vincule abaixo um <strong>e-mail real</strong> para habilitar a recuperação automática em <em>"Esqueci minha senha"</em>:
+                    </p>
+                  `}
+                  <details class="group">
+                    <summary class="text-[11px] font-extrabold text-teal-700 dark:text-teal-300 hover:underline cursor-pointer list-none inline-flex items-center gap-1">
+                      <span>${UI.hasRecoveryEmail ? 'Alterar e-mail de recuperação' : '+ Vincular e-mail de recuperação agora'}</span>
+                      <span class="text-[10px] group-open:rotate-180 transition-transform">▼</span>
+                    </summary>
+                    <form onsubmit="AppActions.submitLinkRecoveryEmail(event)" class="mt-2.5 p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-2.5">
+                      <input
+                        id="acc-recovery-email-input"
+                        type="email"
+                        required
+                        autocomplete="email"
+                        placeholder="Seu e-mail real (ex: nome@gmail.com)"
+                        class="w-full px-3 py-2 rounded-lg text-xs font-bold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700"
+                      />
+                      <input
+                        id="acc-recovery-pass-input"
+                        type="password"
+                        required
+                        autocomplete="current-password"
+                        placeholder="Confirme sua senha atual"
+                        class="w-full px-3 py-2 rounded-lg text-xs font-bold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700"
+                      />
+                      <button
+                        type="submit"
+                        ${UI.accountBusy ? 'disabled' : ''}
+                        class="w-full py-2 rounded-lg bg-teal-600 hover:bg-teal-500 text-white text-xs font-extrabold cursor-pointer disabled:opacity-50"
+                      >
+                        ${UI.accountBusy ? 'Enviando confirmação...' : 'Enviar Link de Confirmação p/ E-mail'}
+                      </button>
+                    </form>
+                  </details>
+                </div>
+
+                <form onsubmit="AppActions.submitChangeAccountPassword(event)" class="space-y-3 pt-2 border-t border-slate-100 dark:border-slate-800">
                   <span class="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400 block">Alterar Minha Senha</span>
                   <div>
                     <input id="acc-current-pass" type="password" required autocomplete="current-password" placeholder="Senha atual" class="w-full px-3.5 py-2 rounded-xl text-xs font-bold bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
@@ -13367,6 +13649,7 @@ function doPost(e) {
       }
 
       const isRegister = UI.authMode === 'register';
+      const isReset = UI.authMode === 'reset';
 
       return `
         <div class="min-h-screen flex flex-col justify-between p-4 sm:p-6 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 relative overflow-hidden">
@@ -13386,48 +13669,52 @@ function doPost(e) {
             </button>
           </div>
 
-          <!-- Cartão Central de Login / Cadastro -->
+          <!-- Cartão Central de Login / Cadastro / Recuperação -->
           <div class="max-w-md w-full mx-auto my-6 bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 rounded-3xl p-6 sm:p-8 shadow-xl space-y-6">
             <div class="flex flex-col items-center text-center gap-3">
               ${renderAgiControlLogoSVG('w-16 h-16')}
               <div class="space-y-1">
                 <h1 class="text-xl sm:text-2xl font-extrabold text-slate-900 dark:text-white tracking-tight">
-                  ${isRegister ? 'Criar Conta no AgiControl' : 'Bem-vindo ao AgiControl'}
+                  ${isReset ? 'Recuperar Minha Senha' : isRegister ? 'Criar Conta no AgiControl' : 'Bem-vindo ao AgiControl'}
                 </h1>
                 <p class="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
                   ${
-                    isRegister
-                      ? 'Escolha um nome de usuário e crie sua senha para controlar sua carteira de clientes e empréstimos bancários.'
-                      : 'Entre com seu nome de usuário e senha para acessar sua carteira.'
+                    isReset
+                      ? 'Informe o e-mail de recuperação vinculado à sua conta para receber o link oficial de redefinição de senha.'
+                      : isRegister
+                      ? 'Defina seu usuário, informe um e-mail para recuperação de senha e acesse seus módulos de Empréstimos e Controle Financeiro.'
+                      : 'Entre com seu nome de usuário ou e-mail cadastrado e sua senha.'
                   }
                 </p>
               </div>
             </div>
 
-            <div class="grid grid-cols-2 gap-1.5 p-1 rounded-2xl bg-slate-100 dark:bg-slate-800">
-              <button
-                type="button"
-                onclick="AppActions.switchAuthMode('login')"
-                class="py-2.5 rounded-xl text-xs font-extrabold transition-all cursor-pointer ${
-                  !isRegister
-                    ? 'bg-white dark:bg-slate-900 text-teal-700 dark:text-teal-300 shadow-xs'
-                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
-                }"
-              >
-                Entrar
-              </button>
-              <button
-                type="button"
-                onclick="AppActions.switchAuthMode('register')"
-                class="py-2.5 rounded-xl text-xs font-extrabold transition-all cursor-pointer ${
-                  isRegister
-                    ? 'bg-white dark:bg-slate-900 text-teal-700 dark:text-teal-300 shadow-xs'
-                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
-                }"
-              >
-                Criar Conta
-              </button>
-            </div>
+            ${!isReset ? `
+              <div class="grid grid-cols-2 gap-1.5 p-1 rounded-2xl bg-slate-100 dark:bg-slate-800">
+                <button
+                  type="button"
+                  onclick="AppActions.switchAuthMode('login')"
+                  class="py-2.5 rounded-xl text-xs font-extrabold transition-all cursor-pointer ${
+                    !isRegister
+                      ? 'bg-white dark:bg-slate-900 text-teal-700 dark:text-teal-300 shadow-xs'
+                      : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                  }"
+                >
+                  Entrar
+                </button>
+                <button
+                  type="button"
+                  onclick="AppActions.switchAuthMode('register')"
+                  class="py-2.5 rounded-xl text-xs font-extrabold transition-all cursor-pointer ${
+                    isRegister
+                      ? 'bg-white dark:bg-slate-900 text-teal-700 dark:text-teal-300 shadow-xs'
+                      : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                  }"
+                >
+                  Criar Conta
+                </button>
+              </div>
+            ` : ''}
 
             ${UI.vaultNotice ? `
               <div class="p-3 rounded-xl bg-teal-50 dark:bg-teal-950/60 border border-teal-200 dark:border-teal-800 text-teal-900 dark:text-teal-200 text-xs font-semibold flex items-start gap-2">
@@ -13443,79 +13730,148 @@ function doPost(e) {
               </div>
             ` : ''}
 
-            <form onsubmit="AppActions.submitAuthForm(event)" class="space-y-4">
-              <div>
-                <label for="auth-username-input" class="block text-xs font-extrabold text-slate-700 dark:text-slate-300 mb-1.5">
-                  Nome de Usuário
-                </label>
-                <input
-                  id="auth-username-input"
-                  type="text"
-                  required
-                  autofocus
-                  autocomplete="username"
-                  placeholder="Ex: joaosilva"
-                  class="w-full px-4 py-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-white text-sm font-bold focus:outline-none focus:ring-2 focus:ring-teal-500"
-                />
-              </div>
-
-              <div>
-                <div class="flex items-center justify-between mb-1.5">
-                  <label for="auth-pass-input" class="text-xs font-extrabold text-slate-700 dark:text-slate-300">
-                    ${isRegister ? 'Criar Senha (mín. 6 caracteres)' : 'Senha'}
-                  </label>
-                  <button
-                    type="button"
-                    onclick="AppActions.toggleVaultShowPass()"
-                    class="text-[11px] font-bold text-teal-600 dark:text-teal-400 hover:underline cursor-pointer"
-                  >
-                    ${UI.vaultShowPass ? 'Ocultar' : 'Mostrar'}
-                  </button>
-                </div>
-                <input
-                  id="auth-pass-input"
-                  type="${UI.vaultShowPass ? 'text' : 'password'}"
-                  required
-                  minlength="6"
-                  autocomplete="${isRegister ? 'new-password' : 'current-password'}"
-                  placeholder="••••••••"
-                  class="w-full px-4 py-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-white text-sm font-bold focus:outline-none focus:ring-2 focus:ring-teal-500"
-                />
-              </div>
-
-              ${isRegister ? `
+            ${isReset ? `
+              <form onsubmit="AppActions.submitPasswordResetForm(event)" class="space-y-4">
                 <div>
-                  <label for="auth-pass-confirm" class="block text-xs font-extrabold text-slate-700 dark:text-slate-300 mb-1.5">
-                    Confirmar Senha
+                  <label for="auth-reset-email-input" class="block text-xs font-extrabold text-slate-700 dark:text-slate-300 mb-1.5">
+                    E-mail Cadastrado na Conta
                   </label>
                   <input
-                    id="auth-pass-confirm"
-                    type="${UI.vaultShowPass ? 'text' : 'password'}"
+                    id="auth-reset-email-input"
+                    type="email"
                     required
-                    minlength="6"
-                    autocomplete="new-password"
-                    placeholder="Repita a senha criada"
+                    autofocus
+                    autocomplete="email"
+                    placeholder="Ex: seuemail@gmail.com"
+                    class="w-full px-4 py-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-white text-sm font-bold focus:outline-none focus:ring-2 focus:ring-teal-500"
+                  />
+                  <p class="text-[11px] text-slate-400 mt-1.5 leading-relaxed">
+                    Caso sua conta tenha sido criada sem e-mail (apenas com nome de usuário), solicite orientação ao Administrador ou vincule um e-mail em <em>Minha Conta</em> após entrar.
+                  </p>
+                </div>
+
+                <button
+                  type="submit"
+                  ${UI.vaultBusy ? 'disabled' : ''}
+                  class="w-full py-3.5 rounded-xl bg-gradient-to-r from-teal-600 to-emerald-600 hover:from-teal-500 hover:to-emerald-500 disabled:opacity-60 text-white font-extrabold text-sm shadow-lg shadow-teal-600/20 cursor-pointer flex items-center justify-center gap-2 transition-all"
+                >
+                  ${
+                    UI.vaultBusy
+                      ? `<span class="w-4 h-4 rounded-full border-2 border-white border-t-transparent animate-spin"></span><span>Enviando link...</span>`
+                      : `<i data-lucide="key-round" class="w-4 h-4"></i><span>Enviar Link de Redefinição</span>`
+                  }
+                </button>
+
+                <button
+                  type="button"
+                  onclick="AppActions.switchAuthMode('login')"
+                  class="w-full py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-extrabold cursor-pointer"
+                >
+                  ← Voltar para o Login
+                </button>
+              </form>
+            ` : `
+              <form onsubmit="AppActions.submitAuthForm(event)" class="space-y-4">
+                <div>
+                  <label for="auth-username-input" class="block text-xs font-extrabold text-slate-700 dark:text-slate-300 mb-1.5">
+                    ${isRegister ? 'Nome de Usuário (sem espaços ou acentos)' : 'Nome de Usuário ou E-mail'}
+                  </label>
+                  <input
+                    id="auth-username-input"
+                    type="text"
+                    required
+                    autofocus
+                    autocomplete="username"
+                    placeholder="${isRegister ? 'Ex: joaosilva' : 'Ex: joaosilva ou seuemail@gmail.com'}"
                     class="w-full px-4 py-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-white text-sm font-bold focus:outline-none focus:ring-2 focus:ring-teal-500"
                   />
                 </div>
-              ` : ''}
 
-              <button
-                type="submit"
-                ${UI.vaultBusy ? 'disabled' : ''}
-                class="w-full py-3.5 rounded-xl bg-gradient-to-r from-teal-600 to-emerald-600 hover:from-teal-500 hover:to-emerald-500 disabled:opacity-60 text-white font-extrabold text-sm shadow-lg shadow-teal-600/20 cursor-pointer flex items-center justify-center gap-2 transition-all"
-              >
-                ${
-                  UI.vaultBusy
-                    ? `<span class="w-4 h-4 rounded-full border-2 border-white border-t-transparent animate-spin"></span><span>${isRegister ? 'Criando sua conta...' : 'Entrando...'}</span>`
-                    : `<i data-lucide="${isRegister ? 'user-check' : 'arrow-right'}" class="w-4 h-4"></i><span>${isRegister ? 'Criar Conta e Acessar' : 'Entrar no AgiControl'}</span>`
-                }
-              </button>
-            </form>
+                ${isRegister ? `
+                  <div>
+                    <label for="auth-email-input" class="block text-xs font-extrabold text-slate-700 dark:text-slate-300 mb-1.5">
+                      E-mail para Login & Recuperação de Senha <span class="text-teal-600 dark:text-teal-400 font-bold">(Recomendado)</span>
+                    </label>
+                    <input
+                      id="auth-email-input"
+                      type="email"
+                      autocomplete="email"
+                      placeholder="Ex: seuemail@gmail.com"
+                      class="w-full px-4 py-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-white text-sm font-bold focus:outline-none focus:ring-2 focus:ring-teal-500"
+                    />
+                    <span class="text-[11px] text-slate-400 block mt-1">Permite recuperar o acesso por e-mail caso esqueça a senha.</span>
+                  </div>
+                ` : ''}
+
+                <div>
+                  <div class="flex items-center justify-between mb-1.5">
+                    <label for="auth-pass-input" class="text-xs font-extrabold text-slate-700 dark:text-slate-300">
+                      ${isRegister ? 'Criar Senha (mín. 6 caracteres)' : 'Senha'}
+                    </label>
+                    <button
+                      type="button"
+                      onclick="AppActions.toggleVaultShowPass()"
+                      class="text-[11px] font-bold text-teal-600 dark:text-teal-400 hover:underline cursor-pointer"
+                    >
+                      ${UI.vaultShowPass ? 'Ocultar' : 'Mostrar'}
+                    </button>
+                  </div>
+                  <input
+                    id="auth-pass-input"
+                    type="${UI.vaultShowPass ? 'text' : 'password'}"
+                    required
+                    minlength="6"
+                    autocomplete="${isRegister ? 'new-password' : 'current-password'}"
+                    placeholder="••••••••"
+                    class="w-full px-4 py-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-white text-sm font-bold focus:outline-none focus:ring-2 focus:ring-teal-500"
+                  />
+                  ${!isRegister ? `
+                    <div class="flex justify-end mt-1.5">
+                      <button
+                        type="button"
+                        onclick="AppActions.switchAuthMode('reset')"
+                        class="text-[11px] font-extrabold text-teal-600 dark:text-teal-400 hover:underline cursor-pointer"
+                      >
+                        Esqueci minha senha
+                      </button>
+                    </div>
+                  ` : ''}
+                </div>
+
+                ${isRegister ? `
+                  <div>
+                    <label for="auth-pass-confirm" class="block text-xs font-extrabold text-slate-700 dark:text-slate-300 mb-1.5">
+                      Confirmar Senha
+                    </label>
+                    <input
+                      id="auth-pass-confirm"
+                      type="${UI.vaultShowPass ? 'text' : 'password'}"
+                      required
+                      minlength="6"
+                      autocomplete="new-password"
+                      placeholder="Repita a senha criada"
+                      class="w-full px-4 py-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-white text-sm font-bold focus:outline-none focus:ring-2 focus:ring-teal-500"
+                    />
+                  </div>
+                ` : ''}
+
+                <button
+                  type="submit"
+                  ${UI.vaultBusy ? 'disabled' : ''}
+                  class="w-full py-3.5 rounded-xl bg-gradient-to-r from-teal-600 to-emerald-600 hover:from-teal-500 hover:to-emerald-500 disabled:opacity-60 text-white font-extrabold text-sm shadow-lg shadow-teal-600/20 cursor-pointer flex items-center justify-center gap-2 transition-all"
+                >
+                  ${
+                    UI.vaultBusy
+                      ? `<span class="w-4 h-4 rounded-full border-2 border-white border-t-transparent animate-spin"></span><span>${isRegister ? 'Criando sua conta...' : 'Entrando...'}</span>`
+                      : `<i data-lucide="${isRegister ? 'user-check' : 'arrow-right'}" class="w-4 h-4"></i><span>${isRegister ? 'Criar Conta e Acessar' : 'Entrar no AgiControl'}</span>`
+                  }
+                </button>
+              </form>
+            `}
           </div>
 
           <div class="max-w-md w-full mx-auto text-center text-[11px] text-slate-400 pb-1">
-            AgiControl • Sincronização em Nuvem Isolada por Usuário
+            AgiControl • Sincronização em Nuvem Isolada por Usuário & Backups Locais Cifrados
           </div>
         </div>
       `;
