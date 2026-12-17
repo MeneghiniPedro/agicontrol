@@ -172,10 +172,22 @@
       runTransaction
     } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
 
+    const APP_VERSION = '1.0.0-RC1';
     const USERNAME_INTERNAL_DOMAIN = '@usuarios.gestaoemprestimos.app';
     const LOCAL_USER_CACHE_PREFIX = 'gestao_emp_fb_cache_v10_';
     const WELCOME_LOCAL_PREFIX = 'agicontrol_welcome_dismissed_v19_';
+    const THEME_LOCAL_KEY = 'agicontrol_theme_pref_v1';
+    const DEFAULT_PAGE_LIMIT = 100;
     const PBKDF2_ITERATIONS = 150000;
+
+    function loadInitialThemePreference() {
+      try {
+        const saved = localStorage.getItem(THEME_LOCAL_KEY);
+        if (saved === 'dark') return true;
+        if (saved === 'light') return false;
+      } catch (ignore) {}
+      return Boolean(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+    }
     const FIRESTORE_INLINE_MAX_CHARS = 700000; // Particionamento automático em chunks acima de ~700 KB
     const FIRESTORE_CHUNK_SIZE_CHARS = 650000;
 
@@ -648,7 +660,7 @@
     // ESTADO DE INTERFACE E DADOS
     // ============================================================================
     const UI = {
-      darkMode: window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches,
+      darkMode: loadInitialThemePreference(),
       appModule: 'loans', // 'loans' (Empréstimos) | 'finance' (Controle Financeiro)
       portfolioMode: 'receivables', // 'receivables' (Clientes - A Receber) | 'payables' (Meus Bancos - A Pagar)
       mobileMenuOpen: false,
@@ -706,6 +718,7 @@
       schedCreditor: 'all',
       schedYear: 'all',
       schedSearch: '',
+      schedRenderLimit: DEFAULT_PAGE_LIMIT,
 
       // Aba Relatórios (Clientes ou Meus Bancos)
       reportPersonId: '',
@@ -742,6 +755,7 @@
       finStatusFilter: 'all',  // 'all' | 'paid' | 'pending'
       finCategoryFilter: 'all',
       finSearch: '',
+      finTxRenderLimit: DEFAULT_PAGE_LIMIT,
       finSelectedTxIds: [],
       finBudgetMonth: getTodayISO().slice(0, 7),
       finReportPeriodMode: 'month', // 'month' | 'year' | 'all'
@@ -931,6 +945,102 @@
       updateMobileHeaderOnScroll();
       updateNavTabsScrollArrows();
     }, { passive: true });
+
+    let isModalSubmitting = false;
+    let searchDebounceTimer = null;
+
+    async function withModalSubmitLock(asyncFn) {
+      if (isModalSubmitting) return;
+      isModalSubmitting = true;
+      try {
+        await asyncFn();
+      } finally {
+        isModalSubmitting = false;
+      }
+    }
+
+    function refreshTodayISOIfChanged(triggerRender = false) {
+      const nowISO = getTodayISO();
+      if (UI.todayISO !== nowISO) {
+        UI.todayISO = nowISO;
+        if (triggerRender && typeof renderApp === 'function') {
+          try { renderApp(); } catch (ignore) {}
+        }
+        return true;
+      }
+      return false;
+    }
+
+    window.addEventListener('focus', () => {
+      refreshTodayISOIfChanged(true);
+    }, { passive: true });
+
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) {
+        refreshTodayISOIfChanged(true);
+      }
+    });
+
+    window.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape') return;
+      if (isModalSubmitting || UI.accountBusy) return;
+
+      if (UI.confirmModal) {
+        e.preventDefault();
+        window.AppActions.closeConfirmModal();
+      } else if (UI.vaultPasswordModal && !UI.vaultPasswordModal.busy) {
+        e.preventDefault();
+        window.AppActions.closeVaultPasswordModal();
+      } else if (UI.adminDeleteUserModal && !UI.adminDeleteUserModal.busy) {
+        e.preventDefault();
+        window.AppActions.closeAdminDeleteUserModal();
+      } else if (UI.adminPasswordModal && !UI.adminPasswordModal.busy) {
+        e.preventDefault();
+        window.AppActions.closeAdminPasswordNoticeModal();
+      } else if (UI.finOfxModal) {
+        e.preventDefault();
+        window.AppActions.closeFinOfxModal();
+      } else if (UI.finWidgetsModalOpen) {
+        e.preventDefault();
+        window.AppActions.closeFinWidgetsModal();
+      } else if (UI.finCategoryModal) {
+        e.preventDefault();
+        window.AppActions.closeFinCategoryModal();
+      } else if (UI.finFixedModal) {
+        e.preventDefault();
+        window.AppActions.closeFinFixedModal();
+      } else if (UI.finTransferModal) {
+        e.preventDefault();
+        window.AppActions.closeFinTransferModal();
+      } else if (UI.finAccountModal) {
+        e.preventDefault();
+        window.AppActions.closeFinAccountModal();
+      } else if (UI.finTxModal) {
+        e.preventDefault();
+        window.AppActions.closeFinTxModal();
+      } else if (UI.editInstModal) {
+        e.preventDefault();
+        window.AppActions.closeEditInstallmentModal();
+      } else if (UI.paymentModal) {
+        e.preventDefault();
+        window.AppActions.closePaymentModal();
+      } else if (UI.loanModal) {
+        e.preventDefault();
+        window.AppActions.closeLoanModal();
+      } else if (UI.personModal) {
+        e.preventDefault();
+        window.AppActions.closePersonModal();
+      } else if (UI.accountModalOpen) {
+        e.preventDefault();
+        window.AppActions.closeAccountModal();
+      } else if (UI.cloudModalOpen) {
+        e.preventDefault();
+        window.AppActions.closeCloudModal();
+      } else if (UI.mobileMenuOpen) {
+        e.preventDefault();
+        window.AppActions.toggleMobileMenu(false);
+      }
+    });
 
     window.addEventListener('beforeunload', (e) => {
       if (isSavingInProgress) {
@@ -2369,8 +2479,21 @@
       return 'upcoming';
     }
 
+    let portfolioMemoSignature = '';
+    const portfolioMemoMap = new Map();
+
     function computePortfolio(filterEntityId = 'all', modeOverride = null) {
       const activeMode = modeOverride || UI.portfolioMode || 'receivables';
+      const stateSig = `${appState.revision || 0}::${appState.updatedAt || ''}::${UI.todayISO || ''}::${(appState.people || []).length}::${(appState.loans || []).length}::${(appState.creditors || []).length}::${(appState.payables || []).length}`;
+      if (portfolioMemoSignature !== stateSig) {
+        portfolioMemoSignature = stateSig;
+        portfolioMemoMap.clear();
+      }
+      const cacheKey = `${activeMode}::${filterEntityId}`;
+      if (portfolioMemoMap.has(cacheKey)) {
+        return portfolioMemoMap.get(cacheKey);
+      }
+
       const isPay = activeMode === 'payables';
 
       const allPeople = isPay ? (appState.creditors || []) : (appState.people || []);
@@ -2722,7 +2845,7 @@
       });
       const yearlySummary = Array.from(yearMap.values()).sort((a, b) => a.year.localeCompare(b.year));
 
-      return {
+      const resultObj = {
         mode: activeMode,
         isPay,
         peopleSummaries,
@@ -2749,6 +2872,8 @@
         overdueAmount: round2(overdueInsts.reduce((s, i) => s + i.amount, 0)),
         nextReceivableGroup
       };
+      portfolioMemoMap.set(cacheKey, resultObj);
+      return resultObj;
     }
 
     // ============================================================================
@@ -2930,10 +3055,27 @@
       };
     }
 
+    let financeMemoSignature = '';
+    const financeMemoMap = new Map();
+
     function computeFinanceOverview(referenceMonthYM = null) {
       const today = UI.todayISO || getTodayISO();
       const currentYM = today.slice(0, 7);
       const targetYM = referenceMonthYM || UI.finSelectedMonth || currentYM;
+      const budgetYMKey = UI.finBudgetMonth || targetYM;
+      const rawFinRef = appState.finance;
+      const txLen = Array.isArray(rawFinRef?.transactions) ? rawFinRef.transactions.length : 0;
+      const accLen = Array.isArray(rawFinRef?.accounts) ? rawFinRef.accounts.length : 0;
+      const catLen = Array.isArray(rawFinRef?.categories) ? rawFinRef.categories.length : 0;
+      const finSig = `${appState.revision || 0}::${appState.updatedAt || ''}::${today}::${txLen}::${accLen}::${catLen}`;
+      if (financeMemoSignature !== finSig) {
+        financeMemoSignature = finSig;
+        financeMemoMap.clear();
+      }
+      const finCacheKey = `${targetYM}::${budgetYMKey}`;
+      if (financeMemoMap.has(finCacheKey)) {
+        return financeMemoMap.get(finCacheKey);
+      }
       const fin = normalizeFinanceState(appState.finance, today) || createDefaultFinanceState(today);
 
       const accounts = fin.accounts || [];
@@ -3256,7 +3398,7 @@
 
       const availableYearsDesc = Array.from(new Set(availableMonthsDesc.map((m) => m.slice(0, 4)))).sort().reverse();
 
-      return {
+      const finOverviewResult = {
         fin,
         targetYM,
         budgetYM,
@@ -3299,6 +3441,8 @@
         totalBudgetTabSpentOnLimited,
         dashboardWidgets: fin.dashboardWidgets || []
       };
+      financeMemoMap.set(finCacheKey, finOverviewResult);
+      return finOverviewResult;
     }
 
     function buildFinanceReportPayload() {
@@ -4431,14 +4575,113 @@
     function pdfSafeText(str) {
       return String(str ?? '')
         .replace(/\u00A0/g, ' ')
+        .replace(/→/g, '->')
+        .replace(/←/g, '<-')
+        .replace(/⇄|↔/g, '<->')
+        .replace(/€|\u20AC/g, 'EUR ')
         .replace(/[—–]/g, '-')
         .replace(/•/g, '|')
-        .replace(/✓/g, '')
+        .replace(/✓|✔/g, '')
         .replace(/[“”]/g, '"')
         .replace(/[‘’]/g, "'")
         .replace(/[^\x20-\x7E\xA1-\xFF]/g, '')
         .replace(/\s+/g, ' ')
         .trim();
+    }
+
+    function renderFinanceReportPrintFallbackHTML(rep) {
+      if (!rep) return '';
+      return `
+        <div class="bg-white text-slate-900 p-6 space-y-5">
+          <div class="flex items-start justify-between border-b-2 border-slate-900 pb-4">
+            <div>
+              <span class="text-[10px] font-extrabold uppercase tracking-widest text-emerald-700">AgiControl • Controle Financeiro</span>
+              <h2 class="text-xl font-extrabold text-slate-900 mt-0.5">Relatório Financeiro — ${escapeHTML(rep.periodLabel)}</h2>
+              <p class="text-xs text-slate-500">Escopo: ${escapeHTML(rep.scopeLabel)} • Emitido em ${formatDateBR(UI.todayISO)}</p>
+            </div>
+            <span class="text-[11px] font-bold text-slate-400">v${APP_VERSION}</span>
+          </div>
+
+          <div class="grid grid-cols-4 gap-3 text-xs tabular-nums print-break-avoid">
+            <div class="p-3 rounded-xl bg-emerald-50 border border-emerald-200">
+              <span class="text-[10px] font-bold uppercase text-emerald-800 block">Entradas</span>
+              <strong class="text-base font-extrabold text-emerald-700 mt-0.5 block">${formatBRL(rep.totalIncome)}</strong>
+            </div>
+            <div class="p-3 rounded-xl bg-rose-50 border border-rose-200">
+              <span class="text-[10px] font-bold uppercase text-rose-800 block">Saídas</span>
+              <strong class="text-base font-extrabold text-rose-700 mt-0.5 block">${formatBRL(rep.totalExpense)}</strong>
+            </div>
+            <div class="p-3 rounded-xl bg-slate-50 border border-slate-200">
+              <span class="text-[10px] font-bold uppercase text-slate-600 block">Resultado Líquido</span>
+              <strong class="text-base font-extrabold ${rep.netResult >= 0 ? 'text-teal-700' : 'text-rose-700'} mt-0.5 block">${rep.netResult >= 0 ? '+' : ''}${formatBRL(rep.netResult)}</strong>
+            </div>
+            <div class="p-3 rounded-xl bg-indigo-50 border border-indigo-200">
+              <span class="text-[10px] font-bold uppercase text-indigo-800 block">Gastos Fixos (Base)</span>
+              <strong class="text-base font-extrabold text-indigo-700 mt-0.5 block">${formatBRL(rep.totalFixedCommitted)}</strong>
+            </div>
+          </div>
+
+          <div class="print-break-avoid">
+            <h3 class="text-xs font-extrabold uppercase tracking-wider text-slate-700 mb-2">1. Posição Consolidada por Conta</h3>
+            <table class="w-full text-left border-collapse text-xs tabular-nums border border-slate-200">
+              <thead>
+                <tr class="bg-slate-100 border-b border-slate-200">
+                  <th class="py-2 px-2.5">Conta</th>
+                  <th class="py-2 px-2.5">Data Saldo Inicial</th>
+                  <th class="py-2 px-2.5 text-right">Abertura</th>
+                  <th class="py-2 px-2.5 text-right">Entradas</th>
+                  <th class="py-2 px-2.5 text-right">Saídas</th>
+                  <th class="py-2 px-2.5 text-right">Transf. Líq.</th>
+                  <th class="py-2 px-2.5 text-right">Saldo Final</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-200">
+                ${rep.accountPositionRows.map((a) => `
+                  <tr>
+                    <td class="py-1.5 px-2.5 font-bold">${escapeHTML(a.name)}${a.excludeFromBudget ? ' [Fora Orç.]' : ''}</td>
+                    <td class="py-1.5 px-2.5">${formatDateBR(a.initialBalanceDate)}</td>
+                    <td class="py-1.5 px-2.5 text-right">${formatBRL(a.openingBalance)}</td>
+                    <td class="py-1.5 px-2.5 text-right text-emerald-700">${formatBRL(a.inflows)}</td>
+                    <td class="py-1.5 px-2.5 text-right text-rose-700">${formatBRL(a.outflows)}</td>
+                    <td class="py-1.5 px-2.5 text-right">${formatBRL(a.netTransfers)}</td>
+                    <td class="py-1.5 px-2.5 text-right font-extrabold">${formatBRL(a.closingBalance)}</td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
+          </div>
+
+          ${rep.periodTxs.length > 0 ? `
+            <div>
+              <h3 class="text-xs font-extrabold uppercase tracking-wider text-slate-700 mb-2">2. Extrato de Lançamentos (${rep.periodTxs.length})</h3>
+              <table class="w-full text-left border-collapse text-[11px] tabular-nums border border-slate-200">
+                <thead>
+                  <tr class="bg-slate-100 border-b border-slate-200">
+                    <th class="py-1.5 px-2">Data</th>
+                    <th class="py-1.5 px-2">Descrição</th>
+                    <th class="py-1.5 px-2">Conta</th>
+                    <th class="py-1.5 px-2">Categoria</th>
+                    <th class="py-1.5 px-2">Status</th>
+                    <th class="py-1.5 px-2 text-right">Valor</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100">
+                  ${rep.periodTxs.map((t) => `
+                    <tr>
+                      <td class="py-1.5 px-2 whitespace-nowrap">${formatDateBR(t.date)}</td>
+                      <td class="py-1.5 px-2 font-semibold">${escapeHTML(t.description)}</td>
+                      <td class="py-1.5 px-2">${t.kind === 'transfer' ? `${escapeHTML(t.accountName)} -> ${escapeHTML(t.toAccountName)}` : escapeHTML(t.accountName)}</td>
+                      <td class="py-1.5 px-2">${escapeHTML(t.categoryName)}</td>
+                      <td class="py-1.5 px-2">${t.status === 'paid' ? 'Realizado' : 'Pendente'}</td>
+                      <td class="py-1.5 px-2 text-right font-bold">${t.kind === 'income' ? '+' : t.kind === 'expense' ? '-' : ''}${formatBRL(t.amount)}</td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>
+            </div>
+          ` : ''}
+        </div>
+      `;
     }
 
     // Constrói um documento PDF A4 vetorial oficial (independe de window.print() bloqueado em iframes)
@@ -4889,6 +5132,7 @@
         UI.reportLoanScope = 'all';
         UI.schedStatus = 'all';
         UI.schedSearch = '';
+        UI.schedRenderLimit = DEFAULT_PAGE_LIMIT;
         ensureValidSelections();
         renderApp();
       },
@@ -4924,6 +5168,9 @@
 
       toggleDarkMode() {
         UI.darkMode = !UI.darkMode;
+        try {
+          localStorage.setItem(THEME_LOCAL_KEY, UI.darkMode ? 'dark' : 'light');
+        } catch (ignore) {}
         document.documentElement.classList.toggle('dark', UI.darkMode);
         renderApp();
       },
@@ -4932,7 +5179,38 @@
         if (key && String(key).startsWith('fin') && key !== 'finSelectedTxIds') {
           clearFinanceTxSelection();
         }
+        if (['schedStatus', 'schedPerson', 'schedCreditor', 'schedYear', 'schedSearch'].includes(key)) {
+          UI.schedRenderLimit = DEFAULT_PAGE_LIMIT;
+        }
+        if (['finSelectedMonth', 'finTxMonthFilter', 'finAccountFilter', 'finKindFilter', 'finStatusFilter', 'finCategoryFilter', 'finSearch'].includes(key)) {
+          UI.finTxRenderLimit = DEFAULT_PAGE_LIMIT;
+        }
         UI[key] = value;
+        renderApp();
+      },
+
+      setSearchUI(key, value) {
+        if (key === 'finSearch') {
+          clearFinanceTxSelection();
+          UI.finTxRenderLimit = DEFAULT_PAGE_LIMIT;
+        } else if (key === 'schedSearch') {
+          UI.schedRenderLimit = DEFAULT_PAGE_LIMIT;
+        }
+        UI[key] = value;
+        if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
+        searchDebounceTimer = setTimeout(() => {
+          searchDebounceTimer = null;
+          renderApp();
+        }, 160);
+      },
+
+      showMoreSchedRows(step = DEFAULT_PAGE_LIMIT) {
+        UI.schedRenderLimit = step === 'all' ? 999999 : (Number(UI.schedRenderLimit) || DEFAULT_PAGE_LIMIT) + (Number(step) || DEFAULT_PAGE_LIMIT);
+        renderApp();
+      },
+
+      showMoreFinTxRows(step = DEFAULT_PAGE_LIMIT) {
+        UI.finTxRenderLimit = step === 'all' ? 999999 : (Number(UI.finTxRenderLimit) || DEFAULT_PAGE_LIMIT) + (Number(step) || DEFAULT_PAGE_LIMIT);
         renderApp();
       },
 
@@ -7441,7 +7719,7 @@
       },
 
       toggleSelectAllVisibleFinTxs() {
-        const visible = window.AppActions.getVisibleFinanceTransactions();
+        const visible = window.AppActions.getVisibleFinanceTransactions().slice(0, UI.finTxRenderLimit || DEFAULT_PAGE_LIMIT);
         const visibleIds = visible.map((t) => t.id);
         if (visibleIds.length === 0) return;
 
@@ -8120,6 +8398,7 @@
       },
 
       async launchFinFixedAsTransaction(fixedId) {
+        if (isModalSubmitting) return;
         ensureFinanceSeededOnAccess(appState);
         const fin = normalizeFinanceState(appState.finance, UI.todayISO);
         const ym = UI.finBudgetMonth || UI.finSelectedMonth;
@@ -8129,6 +8408,9 @@
 
         const alreadyExists = fe.launchedTxId && (fin.transactions || []).some((t) => t.id === fe.launchedTxId);
         const performLaunch = async () => {
+          if (isModalSubmitting) return;
+          isModalSubmitting = true;
+          try {
           const [yNum, mNum] = ym.split('-').map(Number);
           const maxDay = new Date(yNum, mNum, 0).getDate();
           const dayClamped = String(Math.min(fe.dueDay || 10, maxDay)).padStart(2, '0');
@@ -8168,6 +8450,9 @@
             `Gasto fixo "${fe.name}" lançado no extrato de ${formatYMShort(ym)}`,
             `Gasto fixo "${fe.name}" lançado em Lançamentos!`
           );
+          } finally {
+            isModalSubmitting = false;
+          }
         };
 
         if (alreadyExists) {
@@ -8345,6 +8630,10 @@
           }
         } catch (err) {
           console.error('Erro ao gerar PDF financeiro:', err);
+        }
+        const printContainer = document.getElementById('print-only-statement');
+        if (printContainer) {
+          printContainer.innerHTML = renderFinanceReportPrintFallbackHTML(rep);
         }
         window.print();
       },
@@ -9414,6 +9703,9 @@
 
       const sumTotal = filtered.reduce((s, i) => s + i.amount, 0);
       const sumPaid = filtered.filter((i) => i.paid).reduce((s, i) => s + i.amount, 0);
+      const schedLimit = Math.max(DEFAULT_PAGE_LIMIT, Number(UI.schedRenderLimit) || DEFAULT_PAGE_LIMIT);
+      const renderedScheduleRows = filtered.slice(0, schedLimit);
+      const hasMoreSchedRows = filtered.length > renderedScheduleRows.length;
 
       return `
         <div class="space-y-5">
@@ -9454,9 +9746,10 @@
                 </select>
 
                 <input
+                  id="sched-search-input"
                   type="text"
                   value="${escapeHTML(UI.schedSearch)}"
-                  oninput="AppActions.setUI('schedSearch', this.value)"
+                  oninput="AppActions.setSearchUI('schedSearch', this.value)"
                   placeholder="${isPay ? 'Buscar banco, contrato, data...' : 'Buscar cliente, contrato, data...'}"
                   class="w-full sm:w-52 px-3 py-1.5 rounded-xl text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
                 />
@@ -9464,7 +9757,7 @@
             </div>
 
             <div class="pt-2 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 tabular-nums">
-              <span>Listando <strong>${filtered.length}</strong> parcelas (${isPay ? 'Meus Bancos' : 'Clientes'})</span>
+              <span>Listando <strong>${hasMoreSchedRows ? `${renderedScheduleRows.length} de ${filtered.length}` : filtered.length}</strong> parcelas (${isPay ? 'Meus Bancos' : 'Clientes'})</span>
               <div class="flex flex-wrap gap-4">
                 <span>Soma: <strong class="text-slate-900 dark:text-white">${formatBRL(sumTotal)}</strong></span>
                 <span>Pago: <strong class="text-emerald-600 dark:text-emerald-400">${formatBRL(sumPaid)}</strong></span>
@@ -9495,7 +9788,7 @@
                     </tr>
                   </thead>
                   <tbody class="divide-y divide-slate-100 dark:divide-slate-800 tabular-nums">
-                    ${filtered.map((i) => {
+                    ${renderedScheduleRows.map((i) => {
                       const th = COLOR_THEMES[i.loanColor] || COLOR_THEMES.teal;
                       return `
                         <tr class="hover:bg-slate-50/80 dark:hover:bg-slate-800/40">
@@ -9544,7 +9837,7 @@
 
             <!-- Cards Mobile -->
             <div class="lg:hidden grid grid-cols-1 md:grid-cols-2 gap-3">
-              ${filtered.map((i) => `
+              ${renderedScheduleRows.map((i) => `
                 <div class="bg-white dark:bg-slate-900 rounded-2xl p-4 border border-slate-200/80 dark:border-slate-800 shadow-sm">
                   <div class="flex items-start justify-between gap-2 mb-2">
                     <div>
@@ -9573,6 +9866,30 @@
                 </div>
               `).join('')}
             </div>
+
+            ${hasMoreSchedRows ? `
+              <div class="bg-white dark:bg-slate-900 rounded-2xl p-4 border border-slate-200/80 dark:border-slate-800 shadow-sm flex flex-col sm:flex-row items-center justify-between gap-3 text-xs tabular-nums">
+                <span class="text-slate-500 dark:text-slate-400">
+                  Exibindo <strong>${renderedScheduleRows.length}</strong> de <strong>${filtered.length}</strong> parcelas filtradas
+                </span>
+                <div class="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onclick="AppActions.showMoreSchedRows(100)"
+                    class="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 font-extrabold cursor-pointer"
+                  >
+                    + Mostrar mais 100
+                  </button>
+                  <button
+                    type="button"
+                    onclick="AppActions.showMoreSchedRows('all')"
+                    class="px-3.5 py-2 rounded-xl ${isPay ? 'bg-indigo-600 hover:bg-indigo-500' : 'bg-teal-600 hover:bg-teal-500'} text-white font-extrabold cursor-pointer"
+                  >
+                    Mostrar todas (${filtered.length})
+                  </button>
+                </div>
+              </div>
+            ` : ''}
           `}
         </div>
       `;
@@ -9801,29 +10118,29 @@
               <div class="space-y-3">
                 <div>
                   <label class="block text-xs font-bold mb-1">Identificação do Contrato</label>
-                  <input type="text" value="${escapeHTML(UI.simName)}" onchange="AppActions.setUI('simName', this.value)" class="w-full px-3.5 py-2 rounded-xl text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
+                  <input id="sim-name-input" type="text" value="${escapeHTML(UI.simName)}" onchange="AppActions.setUI('simName', this.value)" class="w-full px-3.5 py-2 rounded-xl text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
                 </div>
 
                 <div>
                   <label class="block text-xs font-bold mb-1">Valor Principal (R$)</label>
-                  <input type="number" min="50" step="50" value="${UI.simPrincipal}" oninput="AppActions.setUI('simPrincipal', this.value)" class="w-full px-3.5 py-2 rounded-xl text-sm font-bold tabular-nums bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
+                  <input id="sim-principal-input" type="number" min="50" step="50" value="${UI.simPrincipal}" oninput="AppActions.setUI('simPrincipal', this.value)" class="w-full px-3.5 py-2 rounded-xl text-sm font-bold tabular-nums bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
                 </div>
 
                 <div class="grid grid-cols-2 gap-3">
                   ${UI.simMode === 'price' ? `
                     <div>
                       <label class="block text-xs font-bold mb-1">Taxa de Juros (% a.m.)</label>
-                      <input type="number" min="0" max="50" step="0.01" value="${UI.simRate}" oninput="AppActions.setUI('simRate', this.value)" class="w-full px-3.5 py-2 rounded-xl text-sm font-bold tabular-nums bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
+                      <input id="sim-rate-input" type="number" min="0" max="50" step="0.01" value="${UI.simRate}" oninput="AppActions.setUI('simRate', this.value)" class="w-full px-3.5 py-2 rounded-xl text-sm font-bold tabular-nums bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
                     </div>
                   ` : `
                     <div>
                       <label class="block text-xs font-bold mb-1">Parcela Fixa Manual (R$)</label>
-                      <input type="number" min="1" step="1" value="${UI.simFixedPmt}" oninput="AppActions.setUI('simFixedPmt', this.value)" class="w-full px-3.5 py-2 rounded-xl text-sm font-bold tabular-nums bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
+                      <input id="sim-fixedpmt-input" type="number" min="1" step="1" value="${UI.simFixedPmt}" oninput="AppActions.setUI('simFixedPmt', this.value)" class="w-full px-3.5 py-2 rounded-xl text-sm font-bold tabular-nums bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
                     </div>
                   `}
                   <div>
                     <label class="block text-xs font-bold mb-1">Nº de Parcelas</label>
-                    <input type="number" min="1" max="180" value="${UI.simMonths}" oninput="AppActions.setUI('simMonths', this.value)" class="w-full px-3.5 py-2 rounded-xl text-sm font-bold tabular-nums bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
+                    <input id="sim-months-input" type="number" min="1" max="180" value="${UI.simMonths}" oninput="AppActions.setUI('simMonths', this.value)" class="w-full px-3.5 py-2 rounded-xl text-sm font-bold tabular-nums bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
                   </div>
                 </div>
 
@@ -9922,7 +10239,7 @@
                   <i data-lucide="database-backup" class="w-5 h-5"></i>
                 </div>
                 <div>
-                  <span class="text-[11px] font-extrabold uppercase tracking-wider text-teal-600 dark:text-teal-400">Gerenciamento de Dados • ${escapeHTML(UI.currentUsername)}</span>
+                  <span class="text-[11px] font-extrabold uppercase tracking-wider text-teal-600 dark:text-teal-400">Gerenciamento de Dados • ${escapeHTML(UI.currentUsername)} • v${APP_VERSION}</span>
                   <h3 class="text-lg font-extrabold text-slate-900 dark:text-white mt-0.5">Central de Backups, Exportação & Restauração</h3>
                   <p class="text-xs text-slate-500 dark:text-slate-400">Os backups incluem automaticamente sua carteira de <strong>Empréstimos (Clientes + Meus Bancos)</strong> e todos os dados do <strong>Controle Financeiro</strong>.</p>
                 </div>
@@ -10612,16 +10929,17 @@
               </select>
 
               <input
+                id="fin-search-input"
                 type="text"
                 value="${escapeHTML(UI.finSearch)}"
-                oninput="AppActions.setUI('finSearch', this.value)"
+                oninput="AppActions.setSearchUI('finSearch', this.value)"
                 placeholder="Buscar descrição, data, obs..."
                 class="px-3.5 py-2 rounded-xl text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
               />
             </div>
 
             <div class="pt-2 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 tabular-nums">
-              <span>Exibindo <strong>${filtered.length}</strong> lançamento(s)</span>
+              <span>Exibindo <strong>${filtered.length > (Number(UI.finTxRenderLimit) || DEFAULT_PAGE_LIMIT) ? `${Math.min(filtered.length, Number(UI.finTxRenderLimit) || DEFAULT_PAGE_LIMIT)} de ${filtered.length}` : filtered.length}</strong> lançamento(s)</span>
               <div class="flex flex-wrap items-center gap-4">
                 <span>Entradas no filtro: <strong class="text-emerald-600 dark:text-emerald-400">+${formatBRL(sumIn)}</strong></span>
                 <span>Saídas no filtro: <strong class="text-rose-600 dark:text-rose-400">-${formatBRL(sumOut)}</strong></span>
@@ -10639,11 +10957,15 @@
               </div>
             </div>
           ` : (() => {
-            const visibleIds = filtered.map((x) => x.id);
+            const finLimit = Math.max(DEFAULT_PAGE_LIMIT, Number(UI.finTxRenderLimit) || DEFAULT_PAGE_LIMIT);
+            const renderedTxs = filtered.slice(0, finLimit);
+            const hasMoreFinTxs = filtered.length > renderedTxs.length;
+            const renderedIds = renderedTxs.map((x) => x.id);
             const selSet = new Set(Array.isArray(UI.finSelectedTxIds) ? UI.finSelectedTxIds : []);
             const selectedVisible = filtered.filter((x) => selSet.has(x.id));
+            const selectedRenderedCount = renderedTxs.filter((x) => selSet.has(x.id)).length;
             const selCount = selectedVisible.length;
-            const allVisibleChecked = visibleIds.length > 0 && selCount === visibleIds.length;
+            const allVisibleChecked = renderedIds.length > 0 && selectedRenderedCount === renderedIds.length;
             const someVisibleChecked = selCount > 0 && !allVisibleChecked;
             const selTotalAmount = round2(selectedVisible.reduce((s, x) => s + x.amount, 0));
 
@@ -10695,7 +11017,7 @@
                       onchange="AppActions.toggleSelectAllVisibleFinTxs()"
                       class="w-4 h-4 rounded accent-rose-600 cursor-pointer shrink-0"
                     />
-                    <span>${allVisibleChecked ? 'Desmarcar todos' : `Marcar todos visíveis (${filtered.length})`}</span>
+                    <span>${allVisibleChecked ? 'Desmarcar todos' : `Marcar exibidos (${renderedTxs.length})`}</span>
                   </label>
                   ${selCount > 0 ? `
                     <button
@@ -10709,7 +11031,7 @@
                 </div>
 
                 <div class="grid grid-cols-1 md:grid-cols-2 gap-3 tabular-nums">
-                  ${filtered.map((t) => {
+                  ${renderedTxs.map((t) => {
                     const isChecked = selSet.has(t.id);
                     const isInc = t.kind === 'income';
                     const isTr = t.kind === 'transfer';
@@ -10811,7 +11133,7 @@
                       </tr>
                     </thead>
                     <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
-                      ${filtered.map((t) => {
+                      ${renderedTxs.map((t) => {
                         const isChecked = selSet.has(t.id);
                         const isInc = t.kind === 'income';
                         const isTr = t.kind === 'transfer';
@@ -10890,6 +11212,30 @@
                   </table>
                 </div>
               </div>
+
+              ${hasMoreFinTxs ? `
+                <div class="bg-white dark:bg-slate-900 rounded-2xl p-4 border border-slate-200/80 dark:border-slate-800 shadow-sm flex flex-col sm:flex-row items-center justify-between gap-3 text-xs tabular-nums">
+                  <span class="text-slate-500 dark:text-slate-400">
+                    Exibindo <strong>${renderedTxs.length}</strong> de <strong>${filtered.length}</strong> lançamentos filtrados (os totais acima consideram todos os ${filtered.length})
+                  </span>
+                  <div class="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onclick="AppActions.showMoreFinTxRows(100)"
+                      class="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 font-extrabold cursor-pointer"
+                    >
+                      + Mostrar mais 100
+                    </button>
+                    <button
+                      type="button"
+                      onclick="AppActions.showMoreFinTxRows('all')"
+                      class="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold cursor-pointer"
+                    >
+                      Mostrar todos (${filtered.length})
+                    </button>
+                  </div>
+                </div>
+              ` : ''}
 
             `;
           })()}
@@ -11713,9 +12059,10 @@
 
             <div class="flex items-center gap-2">
               <input
+                id="admin-search-input"
                 type="text"
                 value="${escapeHTML(UI.adminSearch)}"
-                oninput="AppActions.setUI('adminSearch', this.value)"
+                oninput="AppActions.setSearchUI('adminSearch', this.value)"
                 placeholder="Buscar por nome de usuário ou UID..."
                 class="w-full sm:w-72 px-3.5 py-2 rounded-xl text-xs font-semibold bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 focus:outline-none focus:ring-2 focus:ring-teal-500"
               />
@@ -12088,7 +12435,7 @@
         const isPay = isPayablesMode();
         const isSynced = UI.syncStatus === 'synced';
         html += `
-          <div class="fixed inset-0 z-50 lg:hidden flex justify-end bg-slate-950/60 backdrop-blur-xs" onclick="if(event.target===this) AppActions.toggleMobileMenu(false)">
+          <div role="dialog" aria-modal="true" class="fixed inset-0 z-50 lg:hidden flex justify-end bg-slate-950/60 backdrop-blur-xs" onclick="if(event.target===this) AppActions.toggleMobileMenu(false)">
             <div class="w-80 max-w-[86vw] h-full bg-white dark:bg-slate-900 border-l border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col justify-between overflow-y-auto">
               <div class="p-5 space-y-5">
                 <!-- Topo do Menu Mobile -->
@@ -12267,7 +12614,11 @@
               </div>
 
               <!-- Rodapé do Menu Mobile -->
-              <div class="p-5 border-t border-slate-100 dark:border-slate-800">
+              <div class="p-5 border-t border-slate-100 dark:border-slate-800 space-y-2.5">
+                <div class="flex items-center justify-between text-[10px] font-bold text-slate-400">
+                  <span>AgiControl v${APP_VERSION}</span>
+                  <span>Dados Isolados &amp; LGPD</span>
+                </div>
                 <button
                   type="button"
                   onclick="AppActions.logoutAccount()"
@@ -12287,7 +12638,7 @@
         const p = UI.personModal.data;
         const isPay = UI.personModal.flowType === 'payable';
         html += `
-          <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs overflow-y-auto">
+          <div role="dialog" aria-modal="true" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs overflow-y-auto">
             <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-md w-full border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden my-6">
               <div class="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
                 <div>
@@ -12384,7 +12735,7 @@
         };
 
         html += `
-          <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs overflow-y-auto">
+          <div role="dialog" aria-modal="true" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs overflow-y-auto">
             <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-2xl w-full border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden my-6">
               <div class="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
                 <div>
@@ -12574,7 +12925,7 @@
         const initDiff = round2(schedVal - curVal);
 
         html += `
-          <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs overflow-y-auto">
+          <div role="dialog" aria-modal="true" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs overflow-y-auto">
             <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-md w-full border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden my-6">
               <div class="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
                 <div>
@@ -12661,7 +13012,7 @@
       if (UI.editInstModal) {
         const ei = UI.editInstModal;
         html += `
-          <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs">
+          <div role="dialog" aria-modal="true" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs">
             <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-sm w-full border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden">
               <div class="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
                 <div>
@@ -12697,7 +13048,7 @@
       if (UI.accountModalOpen) {
         const isAdm = isCurrentUserAdmin();
         html += `
-          <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/65 backdrop-blur-xs overflow-y-auto">
+          <div role="dialog" aria-modal="true" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/65 backdrop-blur-xs overflow-y-auto">
             <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-md w-full border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden my-6">
               <div class="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
                 <div class="flex items-center gap-3">
@@ -12897,10 +13248,29 @@
                   </form>
                 </details>
 
+                <!-- Transparência de Privacidade & Direitos de Dados (LGPD) -->
+                <details class="group pt-2 border-t border-slate-100 dark:border-slate-800">
+                  <summary class="text-[11px] font-extrabold text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200 cursor-pointer list-none flex items-center justify-between">
+                    <span class="inline-flex items-center gap-1.5">
+                      <i data-lucide="shield" class="w-3.5 h-3.5 text-teal-600 dark:text-teal-400"></i>
+                      Privacidade, Isolamento &amp; Direitos (LGPD)
+                    </span>
+                    <span class="text-[10px] group-open:rotate-180 transition-transform">▼</span>
+                  </summary>
+                  <div class="mt-2.5 p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700 text-[11px] text-slate-600 dark:text-slate-300 space-y-1.5 leading-relaxed">
+                    <p>• <strong>Isolamento por Conta:</strong> Sua carteira financeira e seus contratos são gravados exclusivamente sob o seu UID autenticado no Google Cloud Firestore, sem acesso por terceiros.</p>
+                    <p>• <strong>Dados de Terceiros:</strong> Você atua como controlador das informações de clientes/contatos que cadastrar em sua carteira, devendo utilizá-las apenas para fins legítimos de gestão e cobrança.</p>
+                    <p>• <strong>Portabilidade &amp; Eliminação:</strong> Você pode exportar 100% dos seus dados (JSON, CSV ou <code>.vault.json</code> criptografado com AES-256-GCM) na aba <em>Backup</em> ou eliminar definitivamente sua conta e todos os seus registros na opção acima.</p>
+                  </div>
+                </details>
+
                 <div class="pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between">
-                  <button type="button" onclick="AppActions.logoutAccount()" class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-extrabold bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 cursor-pointer">
-                    <i data-lucide="log-out" class="w-3.5 h-3.5"></i> Sair da Conta
-                  </button>
+                  <div class="flex items-center gap-2">
+                    <button type="button" onclick="AppActions.logoutAccount()" class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-extrabold bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 cursor-pointer">
+                      <i data-lucide="log-out" class="w-3.5 h-3.5"></i> Sair da Conta
+                    </button>
+                    <span class="text-[10px] font-bold text-slate-400">v${APP_VERSION}</span>
+                  </div>
                   <button type="button" onclick="AppActions.closeAccountModal()" class="px-4 py-2 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 cursor-pointer">
                     Fechar
                   </button>
@@ -12916,7 +13286,7 @@
         const vm = UI.vaultPasswordModal;
         const isDecrypt = vm.mode === 'decrypt_import';
         html += `
-          <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-xs">
+          <div role="dialog" aria-modal="true" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-xs">
             <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-md w-full border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden">
               <div class="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
                 <div class="flex items-center gap-2.5">
@@ -12980,7 +13350,7 @@
       if (UI.adminPasswordModal && isCurrentUserAdmin()) {
         const am = UI.adminPasswordModal;
         html += `
-          <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-xs overflow-y-auto">
+          <div role="dialog" aria-modal="true" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-xs overflow-y-auto">
             <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-lg w-full border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden my-6">
               <div class="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
                 <div class="flex items-center gap-2.5">
@@ -13084,7 +13454,7 @@
       if (UI.adminDeleteUserModal && isCurrentUserAdmin()) {
         const dm = UI.adminDeleteUserModal;
         html += `
-          <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-xs overflow-y-auto">
+          <div role="dialog" aria-modal="true" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-xs overflow-y-auto">
             <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-lg w-full border border-rose-200 dark:border-rose-900/70 shadow-2xl overflow-hidden my-6">
               <div class="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
                 <div class="flex items-center gap-2.5">
@@ -13162,7 +13532,7 @@
         const wList = [...(ov.dashboardWidgets || [])].sort((a, b) => a.order - b.order);
 
         html += `
-          <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-xs overflow-y-auto">
+          <div role="dialog" aria-modal="true" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-xs overflow-y-auto">
             <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-xl w-full border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden my-6">
               <div class="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
                 <div>
@@ -13252,7 +13622,7 @@
         );
 
         html += `
-          <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/65 backdrop-blur-xs overflow-y-auto">
+          <div role="dialog" aria-modal="true" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/65 backdrop-blur-xs overflow-y-auto">
             <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-lg w-full border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden my-6">
               <div class="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
                 <div>
@@ -13359,7 +13729,7 @@
       if (UI.finAccountModal) {
         const d = UI.finAccountModal.data;
         html += `
-          <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/65 backdrop-blur-xs overflow-y-auto">
+          <div role="dialog" aria-modal="true" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/65 backdrop-blur-xs overflow-y-auto">
             <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-lg w-full border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden my-6">
               <div class="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
                 <div>
@@ -13452,7 +13822,7 @@
         const d = UI.finTransferModal.data;
         const fin = normalizeFinanceState(appState.finance, UI.todayISO) || createDefaultFinanceState(UI.todayISO);
         html += `
-          <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/65 backdrop-blur-xs">
+          <div role="dialog" aria-modal="true" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/65 backdrop-blur-xs">
             <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-md w-full border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden">
               <div class="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
                 <div>
@@ -13511,7 +13881,7 @@
         const expCats = (fin.categories || []).filter((c) => c.kind === 'expense');
 
         html += `
-          <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/65 backdrop-blur-xs">
+          <div role="dialog" aria-modal="true" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/65 backdrop-blur-xs">
             <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-md w-full border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden">
               <div class="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
                 <div>
@@ -13568,7 +13938,7 @@
       if (UI.finCategoryModal) {
         const d = UI.finCategoryModal.data;
         html += `
-          <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/65 backdrop-blur-xs">
+          <div role="dialog" aria-modal="true" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/65 backdrop-blur-xs">
             <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-md w-full border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden">
               <div class="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
                 <h3 class="text-base font-extrabold">${UI.finCategoryModal.mode === 'create' ? 'Nova Categoria Financeira' : 'Editar Categoria'}</h3>
@@ -13613,7 +13983,7 @@
         const visibleRows = om.hideDuplicates ? (om.items || []).filter((x) => !x.isDuplicate) : (om.items || []);
 
         html += `
-          <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-xs overflow-y-auto">
+          <div role="dialog" aria-modal="true" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-xs overflow-y-auto">
             <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-4xl w-full border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden my-6">
               <div class="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
                 <div>
@@ -14001,7 +14371,7 @@
         }
 
         html += `
-          <div class="fixed inset-0 z-50 flex items-center justify-center p-2.5 sm:p-4 bg-slate-950/75 backdrop-blur-xs overflow-hidden">
+          <div role="dialog" aria-modal="true" class="fixed inset-0 z-50 flex items-center justify-center p-2.5 sm:p-4 bg-slate-950/75 backdrop-blur-xs overflow-hidden">
             <div class="bg-white dark:bg-slate-900 rounded-2xl sm:rounded-3xl max-w-2xl w-full max-h-[90dvh] sm:max-h-[86vh] flex flex-col border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden">
               <!-- Navegação Superior em Abas / Etapas (shrink-0 p/ nunca comprimir) -->
               <div class="shrink-0 px-3.5 sm:px-6 pt-3.5 sm:pt-5 pb-2.5 sm:pb-3 border-b border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/80 space-y-2.5">
@@ -14106,7 +14476,7 @@
       // 6. Modal Confirmação
       if (UI.confirmModal) {
         html += `
-          <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs">
+          <div role="dialog" aria-modal="true" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs">
             <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-md w-full p-6 border border-slate-200 dark:border-slate-800 shadow-2xl space-y-4">
               <h3 class="text-base font-extrabold">${escapeHTML(UI.confirmModal.title)}</h3>
               <p class="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">${escapeHTML(UI.confirmModal.message)}</p>
@@ -14368,6 +14738,10 @@
                       class="w-full px-4 py-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-white text-sm font-bold focus:outline-none focus:ring-2 focus:ring-teal-500"
                     />
                   </div>
+
+                  <div class="p-3 rounded-xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200/80 dark:border-slate-800 text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                    <strong class="text-slate-700 dark:text-slate-300">Privacidade &amp; LGPD:</strong> Seus dados financeiros ficam isolados na sua conta autenticada, com exportação livre (JSON/CSV/Vault AES-256) e opção de exclusão imediata e definitiva em <em>Minha Conta</em>.
+                  </div>
                 ` : ''}
 
                 <button
@@ -14386,7 +14760,7 @@
           </div>
 
           <div class="max-w-md w-full mx-auto text-center text-[11px] text-slate-400 pb-1">
-            AgiControl • Sincronização em Nuvem Isolada por Usuário & Backups Locais Cifrados
+            AgiControl v${APP_VERSION} • Sincronização Isolada por Usuário, LGPD & Backups Locais Cifrados
           </div>
         </div>
       `;
@@ -14398,6 +14772,25 @@
     function renderApp() {
       const root = document.getElementById('app-root');
       if (!root) return;
+
+      refreshTodayISOIfChanged(false);
+
+      // Captura campo de texto focado (busca/simulador) e posição do cursor antes de atualizar o DOM
+      const activeEl = document.activeElement;
+      const preserveFocusInfo =
+        activeEl &&
+        activeEl.id &&
+        root.contains(activeEl) &&
+        (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA') &&
+        activeEl.type !== 'checkbox' &&
+        activeEl.type !== 'radio' &&
+        activeEl.type !== 'file'
+          ? {
+              id: activeEl.id,
+              selStart: (() => { try { return activeEl.selectionStart; } catch { return null; } })(),
+              selEnd: (() => { try { return activeEl.selectionEnd; } catch { return null; } })()
+            }
+          : null;
 
       if (UI.authInitializing || !UI.vaultUnlocked || !firestoreUser) {
         root.innerHTML = renderAuthScreenHTML();
@@ -14418,7 +14811,8 @@
 
       const isPay = isPayablesMode();
       const activeCtx = getActiveContextEntityId();
-      const portfolio = computePortfolio(activeCtx, UI.portfolioMode);
+      // Só calcula a carteira de empréstimos quando estiver no módulo Empréstimos ou na aba Backup (PERF-02)
+      const portfolio = (!isFin || UI.activeTab === 'backup') ? computePortfolio(activeCtx, UI.portfolioMode) : null;
       const entitiesList = isPay ? (appState.creditors || []) : (appState.people || []);
 
       const navTabs = isFin
@@ -14858,6 +15252,32 @@
       if (nextTabsScroll && prevTabsScroll > 0) {
         nextTabsScroll.scrollLeft = prevTabsScroll;
       }
+
+      if (preserveFocusInfo) {
+        const restoredEl = document.getElementById(preserveFocusInfo.id);
+        if (restoredEl) {
+          const searchKeyMap = {
+            'sched-search-input': 'schedSearch',
+            'fin-search-input': 'finSearch',
+            'admin-search-input': 'adminSearch'
+          };
+          const mappedKey = searchKeyMap[preserveFocusInfo.id];
+          if (mappedKey && typeof UI[mappedKey] === 'string' && restoredEl.value !== UI[mappedKey]) {
+            restoredEl.value = UI[mappedKey];
+          }
+          try {
+            restoredEl.focus({ preventScroll: true });
+            if (preserveFocusInfo.selStart !== null && typeof restoredEl.setSelectionRange === 'function') {
+              const len = restoredEl.value.length;
+              restoredEl.setSelectionRange(
+                Math.min(preserveFocusInfo.selStart, len),
+                Math.min(preserveFocusInfo.selEnd ?? preserveFocusInfo.selStart, len)
+              );
+            }
+          } catch (ignore) {}
+        }
+      }
+
       requestAnimationFrame(updateNavTabsScrollArrows);
     }
 
