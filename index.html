@@ -172,7 +172,7 @@
       runTransaction
     } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
 
-    const APP_VERSION = '1.0.0-RC1';
+    const APP_VERSION = '1.0.0-RC2';
     const USERNAME_INTERNAL_DOMAIN = '@usuarios.gestaoemprestimos.app';
     const LOCAL_USER_CACHE_PREFIX = 'gestao_emp_fb_cache_v10_';
     const WELCOME_LOCAL_PREFIX = 'agicontrol_welcome_dismissed_v19_';
@@ -526,7 +526,7 @@
           }))
         : [];
 
-      const transactions = Array.isArray(rawFin.transactions)
+      const rawNormalizedTxs = Array.isArray(rawFin.transactions)
         ? rawFin.transactions.map((t, idx) => {
             const kind = ['income', 'expense', 'transfer'].includes(t.kind) ? t.kind : 'expense';
             const rawDtCandidate = String(t.date || '').slice(0, 10);
@@ -534,10 +534,11 @@
               ? rawDtCandidate
               : (isValidCalendarISO(fallbackTodayISO) ? fallbackTodayISO : getTodayISO());
             const subType = ['regular', 'refund', 'adjustment'].includes(t.subType) ? t.subType : 'regular';
+            const hasPair = kind !== 'transfer' && t.transferPairId && t.pairedTxId;
             return {
               id: sanitizeSafeId(t.id || `tx_${idx + 1}`, 'tx_'),
               kind,
-              subType,
+              subType: hasPair ? 'regular' : subType,
               date: dt,
               ym: dt.slice(0, 7),
               amount: sanitizeMoney(t.amount, { min: 0, max: 999999999.99 }).value,
@@ -552,7 +553,10 @@
                   : 'Lançamento'),
               accountId: t.accountId ? sanitizeSafeId(t.accountId, 'acc_') : (accounts[0]?.id || ''),
               toAccountId: kind === 'transfer' && t.toAccountId ? sanitizeSafeId(t.toAccountId, 'acc_') : '',
-              categoryId: kind === 'transfer' || !t.categoryId ? '' : sanitizeSafeId(t.categoryId, 'cat_'),
+              categoryId: kind === 'transfer' || hasPair || !t.categoryId ? '' : sanitizeSafeId(t.categoryId, 'cat_'),
+              transferPairId: hasPair ? sanitizeSafeId(t.transferPairId, 'pair_') : '',
+              pairedTxId: hasPair ? sanitizeSafeId(t.pairedTxId, 'tx_') : '',
+              pairedAccountId: hasPair && t.pairedAccountId ? sanitizeSafeId(t.pairedAccountId, 'acc_') : '',
               status: t.status === 'pending' ? 'pending' : 'paid',
               fitid: t.fitid ? String(t.fitid).trim() : '',
               source: t.source || 'manual',
@@ -560,6 +564,30 @@
             };
           })
         : [];
+
+      // Auto-saneamento de pares amarrados (Modelo B): limpa vínculos caso a outra ponta não exista ou não seja recíproca
+      const txLookupById = new Map(rawNormalizedTxs.map((tx) => [tx.id, tx]));
+      const accIdSet = new Set(accounts.map((a) => a.id));
+      const transactions = rawNormalizedTxs.map((tx) => {
+        if (!tx.transferPairId || !tx.pairedTxId) return tx;
+        const partner = txLookupById.get(tx.pairedTxId);
+        const validReciprocal =
+          partner &&
+          partner.id !== tx.id &&
+          partner.transferPairId === tx.transferPairId &&
+          partner.pairedTxId === tx.id &&
+          ((tx.kind === 'expense' && partner.kind === 'income') || (tx.kind === 'income' && partner.kind === 'expense')) &&
+          tx.accountId !== partner.accountId &&
+          (accIdSet.has(tx.accountId) || accIdSet.has(partner.accountId));
+
+        if (!validReciprocal) {
+          return { ...tx, transferPairId: '', pairedTxId: '', pairedAccountId: '' };
+        }
+        return {
+          ...tx,
+          pairedAccountId: partner.accountId
+        };
+      });
 
       const budgets = {};
       if (rawFin.budgets && typeof rawFin.budgets === 'object') {
@@ -2884,6 +2912,33 @@
     // - Leitor OFX com detecção de duplicidades (FITID ou data+valor+descrição)
     // - Orçamento por categoria + Gastos Fixos ("sem fazer nada") + PDF Vetorial A4
     // ============================================================================
+    function evaluateTransferPairCandidate(selectedTxs) {
+      const list = Array.isArray(selectedTxs) ? selectedTxs : [];
+      if (list.length !== 2) {
+        return { canPair: false, reason: 'Selecione exatamente 2 lançamentos para amarrar uma transferência.' };
+      }
+      const [a, b] = list;
+      if (a.kind === 'transfer' || b.kind === 'transfer' || a.transferPairId || b.transferPairId) {
+        return { canPair: false, reason: 'Um dos itens selecionados já está registrado ou vinculado como transferência.' };
+      }
+      const hasOppositeKinds = (a.kind === 'expense' && b.kind === 'income') || (a.kind === 'income' && b.kind === 'expense');
+      if (!hasOppositeKinds) {
+        return { canPair: false, reason: 'Selecione 1 lançamento de Saída (-) e 1 lançamento de Entrada (+).' };
+      }
+      if (!a.accountId || !b.accountId || a.accountId === b.accountId) {
+        return { canPair: false, reason: 'Os dois lançamentos precisam pertencer a contas bancárias diferentes.' };
+      }
+      if (Math.abs(round2(a.amount) - round2(b.amount)) >= 0.005 || round2(a.amount) <= 0) {
+        return {
+          canPair: false,
+          reason: `Os valores precisam ser iguais (${formatBRL(a.amount)} vs. ${formatBRL(b.amount)}).`
+        };
+      }
+      const outTx = a.kind === 'expense' ? a : b;
+      const inTx = a.kind === 'income' ? a : b;
+      return { canPair: true, reason: '', outTx, inTx };
+    }
+
     function getAccountTypeLabel(type) {
       const map = {
         checking: 'Conta Corrente',
@@ -2993,7 +3048,7 @@
       return { bankName, transactions: items, skippedCount, error: '' };
     }
 
-    function computeAccountBalanceAtDate(acc, allPaidTxs, upToDateISO = '9999-12-31') {
+    function computeAccountBalanceAtDate(acc, allTxs, upToDateISO = '9999-12-31') {
       const initBal = round2(Number(acc.initialBalance) || 0);
       const baseDate = acc.initialBalanceDate || '1970-01-01';
       // Se estamos consultando um mês anterior à data base estipulada para esta conta, ainda não existia saldo base
@@ -3005,6 +3060,7 @@
           outflows: 0,
           transfersIn: 0,
           transfersOut: 0,
+          unreconciledCount: 0,
           ignoredBeforeInitCount: 0,
           balance: 0
         };
@@ -3014,21 +3070,29 @@
       let outflows = 0;
       let transfersIn = 0;
       let transfersOut = 0;
+      let unreconciledCount = 0;
       let ignoredBeforeInitCount = 0;
 
-      for (let i = 0; i < allPaidTxs.length; i++) {
-        const tx = allPaidTxs[i];
+      for (let i = 0; i < allTxs.length; i++) {
+        const tx = allTxs[i];
         if (tx.date > upToDateISO) continue;
+        const isPairedTr = Boolean(tx.transferPairId && tx.pairedTxId);
 
         if (tx.accountId === acc.id) {
           if (tx.date < baseDate) {
             ignoredBeforeInitCount += 1;
-          } else if (tx.kind === 'income') {
-            inflows += tx.amount;
-          } else if (tx.kind === 'expense') {
-            outflows += tx.amount;
-          } else if (tx.kind === 'transfer') {
-            transfersOut += tx.amount;
+          } else {
+            if (tx.status === 'pending') unreconciledCount += 1;
+            if (isPairedTr) {
+              if (tx.kind === 'income') transfersIn += tx.amount;
+              else if (tx.kind === 'expense') transfersOut += tx.amount;
+            } else if (tx.kind === 'income') {
+              inflows += tx.amount;
+            } else if (tx.kind === 'expense') {
+              outflows += tx.amount;
+            } else if (tx.kind === 'transfer') {
+              transfersOut += tx.amount;
+            }
           }
         }
 
@@ -3036,6 +3100,7 @@
           if (tx.date < baseDate) {
             ignoredBeforeInitCount += 1;
           } else {
+            if (tx.status === 'pending') unreconciledCount += 1;
             transfersIn += tx.amount;
           }
         }
@@ -3050,6 +3115,7 @@
         transfersIn: round2(transfersIn),
         transfersOut: round2(transfersOut),
         netTransfers: round2(transfersIn - transfersOut),
+        unreconciledCount,
         ignoredBeforeInitCount,
         balance
       };
@@ -3084,16 +3150,30 @@
       const accMap = new Map(accounts.map((a) => [a.id, a]));
       const catMap = new Map(categories.map((c) => [c.id, c]));
 
-      const paidTxs = rawTxs.filter((t) => t.status === 'paid');
+      const rawTxById = new Map(rawTxs.map((t) => [t.id, t]));
 
-      // 1. Enriquece todas as transações com nomes, status frente à data do saldo inicial e exclusão do orçamento
+      // 1. Enriquece todas as transações com nomes, status de par amarrado (Modelo B), data do saldo inicial e exclusão do orçamento
       const enrichedTxs = [...rawTxs]
         .sort((a, b) => b.date.localeCompare(a.date) || String(b.id).localeCompare(String(a.id)))
         .map((tx) => {
           const fromAcc = accMap.get(tx.accountId) || null;
+          const isPairedTransfer = Boolean(tx.transferPairId && tx.pairedTxId);
+          const partnerTx = isPairedTransfer ? (rawTxById.get(tx.pairedTxId) || null) : null;
+          const pairedAcc = isPairedTransfer
+            ? (accMap.get(partnerTx?.accountId || tx.pairedAccountId) || null)
+            : null;
           const toAcc = tx.kind === 'transfer' ? (accMap.get(tx.toAccountId) || null) : null;
+
+          const pairedAccountName = pairedAcc ? pairedAcc.name : (isPairedTransfer ? 'Outra Conta' : '');
           const cat = tx.kind === 'transfer'
             ? { id: '', name: 'Transferência entre Contas', kind: 'transfer', color: 'indigo' }
+            : isPairedTransfer
+            ? {
+                id: '',
+                name: tx.kind === 'expense' ? `⇄ Transf. p/ ${pairedAccountName}` : `⇄ Transf. de ${pairedAccountName}`,
+                kind: 'transfer',
+                color: 'indigo'
+              }
             : (catMap.get(tx.categoryId) || { id: '', name: 'Sem Categoria', kind: tx.kind, color: 'slate' });
 
           const beforeFromInitDate = Boolean(fromAcc && tx.date < (fromAcc.initialBalanceDate || '1970-01-01'));
@@ -3101,6 +3181,9 @@
 
           return {
             ...tx,
+            isPairedTransfer,
+            pairedAccountName,
+            pairedDate: partnerTx?.date || '',
             accountName: fromAcc ? fromAcc.name : 'Conta Removida',
             accountColor: fromAcc ? fromAcc.color : 'slate',
             accountExcluded: Boolean(fromAcc?.excludeFromBudget),
@@ -3114,17 +3197,17 @@
           };
         });
 
-      // 2. Saldos atuais por conta (respeitando initialBalanceDate de cada conta!)
+      // 2. Saldos atuais por conta (Conciliados + Não conciliados integram o saldo respeitando initialBalanceDate!)
       const accountsWithBalances = accounts.map((acc) => {
-        const calc = computeAccountBalanceAtDate(acc, paidTxs, '9999-12-31');
-        const monthPaidForAcc = paidTxs.filter(
-          (t) => t.ym === targetYM && t.date >= (acc.initialBalanceDate || '1970-01-01')
+        const calc = computeAccountBalanceAtDate(acc, rawTxs, '9999-12-31');
+        const monthTxsForAcc = rawTxs.filter(
+          (t) => t.ym === targetYM && t.date >= (acc.initialBalanceDate || '1970-01-01') && !(t.transferPairId && t.pairedTxId)
         );
         const monthIn = round2(
-          monthPaidForAcc.filter((t) => t.kind === 'income' && t.accountId === acc.id).reduce((s, t) => s + t.amount, 0)
+          monthTxsForAcc.filter((t) => t.kind === 'income' && t.accountId === acc.id).reduce((s, t) => s + t.amount, 0)
         );
         const monthOut = round2(
-          monthPaidForAcc.filter((t) => t.kind === 'expense' && t.accountId === acc.id).reduce((s, t) => s + t.amount, 0)
+          monthTxsForAcc.filter((t) => t.kind === 'expense' && t.accountId === acc.id).reduce((s, t) => s + t.amount, 0)
         );
         return {
           ...acc,
@@ -3146,26 +3229,25 @@
       // Mapa rápido de categorias para verificar se um Estorno (refund) pertence a categoria de Despesa
       const catKindMap = new Map(categories.map((c) => [c.id, c.kind]));
 
-      // 3. Totais do Mês Selecionado (apenas contas NO ORÇAMENTO e após a data do saldo inicial da conta)
-      // Nota: Transferências são neutras em receitas/despesas; Ajustes de Saldo não inflam receitas/despesas operacionais;
-      // Estornos/Reembolsos (subType === 'refund') abatem a despesa da categoria vinculada quando aplicável.
+      // 3. Totais do Mês Selecionado (Conciliados + Não conciliados nas contas NO ORÇAMENTO após initialBalanceDate)
       const monthTxsAll = enrichedTxs.filter((t) => t.ym === targetYM);
       const monthTxsBudget = monthTxsAll.filter((t) => includedAccountIds.has(t.accountId) && !t.beforeFromInitDate);
 
       const isRefundIntoExpenseCat = (t) =>
+        !t.isPairedTransfer &&
         t.subType === 'refund' &&
         t.kind === 'income' &&
         t.categoryId &&
         catKindMap.get(t.categoryId) === 'expense';
 
       const isOperationalIncome = (t) =>
-        t.status === 'paid' &&
+        !t.isPairedTransfer &&
         t.kind === 'income' &&
         t.subType !== 'adjustment' &&
         !isRefundIntoExpenseCat(t);
 
       const isOperationalExpense = (t) =>
-        t.status === 'paid' &&
+        !t.isPairedTransfer &&
         t.kind === 'expense' &&
         t.subType !== 'adjustment';
 
@@ -3176,43 +3258,54 @@
         monthTxsBudget.filter(isOperationalExpense).reduce((s, t) => s + t.amount, 0)
       );
       const monthRefundsOnExpense = round2(
-        monthTxsBudget.filter(isRefundIntoExpenseCat).filter((t) => t.status === 'paid').reduce((s, t) => s + t.amount, 0)
+        monthTxsBudget.filter(isRefundIntoExpenseCat).reduce((s, t) => s + t.amount, 0)
       );
       const monthExpense = round2(Math.max(0, grossMonthExpense - monthRefundsOnExpense));
       const monthAdjustmentsNet = round2(
         monthTxsBudget
-          .filter((t) => t.status === 'paid' && t.subType === 'adjustment')
+          .filter((t) => !t.isPairedTransfer && t.subType === 'adjustment')
           .reduce((s, t) => s + (t.kind === 'income' ? t.amount : -t.amount), 0)
       );
       const monthPendingIncome = round2(
-        monthTxsBudget.filter((t) => t.kind === 'income' && t.status === 'pending' && t.subType !== 'adjustment').reduce((s, t) => s + t.amount, 0)
+        monthTxsBudget.filter((t) => isOperationalIncome(t) && t.status === 'pending').reduce((s, t) => s + t.amount, 0)
       );
       const monthPendingExpense = round2(
-        monthTxsBudget.filter((t) => t.kind === 'expense' && t.status === 'pending' && t.subType !== 'adjustment').reduce((s, t) => s + t.amount, 0)
+        monthTxsBudget.filter((t) => isOperationalExpense(t) && t.status === 'pending').reduce((s, t) => s + t.amount, 0)
       );
-      const monthTransfers = round2(
-        monthTxsAll
-          .filter(
-            (t) =>
-              t.kind === 'transfer' &&
-              t.status === 'paid' &&
-              !t.beforeFromInitDate &&
-              !t.beforeToInitDate &&
-              (includedAccountIds.has(t.accountId) || includedAccountIds.has(t.toAccountId))
-          )
-          .reduce((s, t) => s + t.amount, 0)
-      );
-      // Fluxo líquido entre perímetro no orçamento e contas fora do orçamento no mês
+
+      const countedTransferPairIds = new Set();
+      let monthTransfersAcc = 0;
+      monthTxsAll.forEach((t) => {
+        if (t.kind === 'transfer' && !t.beforeFromInitDate && !t.beforeToInitDate) {
+          if (includedAccountIds.has(t.accountId) || includedAccountIds.has(t.toAccountId)) {
+            monthTransfersAcc += t.amount;
+          }
+        } else if (t.isPairedTransfer && !t.beforeFromInitDate) {
+          const touchesIncluded = includedAccountIds.has(t.accountId) || includedAccountIds.has(t.pairedAccountId);
+          if (touchesIncluded && !countedTransferPairIds.has(t.transferPairId)) {
+            countedTransferPairIds.add(t.transferPairId);
+            monthTransfersAcc += t.amount;
+          }
+        }
+      });
+      const monthTransfers = round2(monthTransfersAcc);
+
       const monthOffBudgetNetFlow = round2(
-        monthTxsAll
-          .filter((t) => t.kind === 'transfer' && t.status === 'paid' && !t.beforeFromInitDate && !t.beforeToInitDate)
-          .reduce((s, t) => {
+        monthTxsAll.reduce((s, t) => {
+          if (t.kind === 'transfer' && !t.beforeFromInitDate && !t.beforeToInitDate) {
             const fromIn = includedAccountIds.has(t.accountId);
             const toIn = includedAccountIds.has(t.toAccountId);
-            if (fromIn && !toIn) return s - t.amount; // Saiu do orçamento para reserva/investimento
-            if (!fromIn && toIn) return s + t.amount; // Entrou no orçamento vindo de reserva/investimento
-            return s;
-          }, 0)
+            if (fromIn && !toIn) return s - t.amount;
+            if (!fromIn && toIn) return s + t.amount;
+          } else if (t.isPairedTransfer && !t.beforeFromInitDate) {
+            const thisIn = includedAccountIds.has(t.accountId);
+            const partnerIn = includedAccountIds.has(t.pairedAccountId);
+            if (thisIn && !partnerIn) {
+              return t.kind === 'expense' ? s - t.amount : s + t.amount;
+            }
+          }
+          return s;
+        }, 0)
       );
       const monthNetResult = round2(monthIncome - monthExpense);
       const monthSavingsRatePct = monthIncome > 0 ? ((monthIncome - monthExpense) / monthIncome) * 100 : 0;
@@ -3221,7 +3314,7 @@
       const incByCatMap = new Map();
       const expByCatMap = new Map();
       monthTxsBudget.forEach((t) => {
-        if (t.status !== 'paid' || t.subType === 'adjustment') return;
+        if (t.isPairedTransfer || t.subType === 'adjustment') return;
         if (isRefundIntoExpenseCat(t)) {
           const key = t.categoryId;
           const catObj = catMap.get(key);
@@ -3286,7 +3379,7 @@
       const monthlySeries = sortedMonthsAsc.map((ym) => {
         const endOfYM = `${ym}-31`;
         const rowsInYM = enrichedTxs.filter(
-          (t) => t.ym === ym && t.status === 'paid' && includedAccountIds.has(t.accountId) && !t.beforeFromInitDate
+          (t) => t.ym === ym && includedAccountIds.has(t.accountId) && !t.beforeFromInitDate
         );
         const inc = round2(rowsInYM.filter(isOperationalIncome).reduce((s, t) => s + t.amount, 0));
         const gExp = round2(rowsInYM.filter(isOperationalExpense).reduce((s, t) => s + t.amount, 0));
@@ -3298,7 +3391,7 @@
         let budgetNetWorthAtYM = 0;
         let allAccountsNetWorthAtYM = 0;
         accounts.forEach((acc) => {
-          const snap = computeAccountBalanceAtDate(acc, paidTxs, endOfYM);
+          const snap = computeAccountBalanceAtDate(acc, rawTxs, endOfYM);
           if (snap.activeAtDate) {
             allAccountsNetWorthAtYM += snap.balance;
             if (!acc.excludeFromBudget) {
@@ -3351,7 +3444,7 @@
 
       const buildCategoryBudgetProgress = (ymForCalc, limitsMap) => {
         const rowsInYM = enrichedTxs.filter(
-          (t) => t.ym === ymForCalc && t.status === 'paid' && includedAccountIds.has(t.accountId) && !t.beforeFromInitDate && t.subType !== 'adjustment'
+          (t) => t.ym === ymForCalc && !t.isPairedTransfer && includedAccountIds.has(t.accountId) && !t.beforeFromInitDate && t.subType !== 'adjustment'
         );
         return categories
           .filter((c) => c.kind === 'expense')
@@ -3487,11 +3580,11 @@
       });
 
       const paidInScope = periodTxs.filter(
-        (t) => t.status === 'paid' && scopedAccIds.has(t.accountId) && !t.beforeFromInitDate
+        (t) => scopedAccIds.has(t.accountId) && !t.beforeFromInitDate && !t.isPairedTransfer
       );
       const repCatKindMap = new Map(ov.categories.map((c) => [c.id, c.kind]));
       const isRepRefundExp = (t) =>
-        t.subType === 'refund' && t.kind === 'income' && t.categoryId && repCatKindMap.get(t.categoryId) === 'expense';
+        !t.isPairedTransfer && t.subType === 'refund' && t.kind === 'income' && t.categoryId && repCatKindMap.get(t.categoryId) === 'expense';
       const totalIncome = round2(
         paidInScope
           .filter((t) => t.kind === 'income' && t.subType !== 'adjustment' && !isRepRefundExp(t))
@@ -3504,11 +3597,17 @@
       );
       const repRefundExp = round2(paidInScope.filter(isRepRefundExp).reduce((s, t) => s + t.amount, 0));
       const totalExpense = round2(Math.max(0, grossRepExp - repRefundExp));
-      const totalTransfers = round2(
-        periodTxs
-          .filter((t) => t.status === 'paid' && t.kind === 'transfer' && !t.beforeFromInitDate && !t.beforeToInitDate)
-          .reduce((s, t) => s + t.amount, 0)
-      );
+      const seenRepPairIds = new Set();
+      let repTransfersSum = 0;
+      periodTxs.forEach((t) => {
+        if (t.kind === 'transfer' && !t.beforeFromInitDate && !t.beforeToInitDate) {
+          repTransfersSum += t.amount;
+        } else if (t.isPairedTransfer && !t.beforeFromInitDate && !seenRepPairIds.has(t.transferPairId)) {
+          seenRepPairIds.add(t.transferPairId);
+          repTransfersSum += t.amount;
+        }
+      });
+      const totalTransfers = round2(repTransfersSum);
       const netResult = round2(totalIncome - totalExpense);
       const savingsPct = totalIncome > 0 ? (netResult / totalIncome) * 100 : 0;
 
@@ -3606,13 +3705,12 @@
       const incomeCategoriesRows = catSummary('income');
       const expenseCategoriesRows = catSummary('expense');
 
-      // Posição / Extrato por Conta no período respeitando initialBalanceDate
-      const allPaidRaw = ov.fin.transactions.filter((t) => t.status === 'paid');
+      // Posição / Extrato por Conta no período respeitando initialBalanceDate (Conciliados + Não conciliados)
+      const allRawTxs = ov.fin.transactions || [];
       const accountPositionRows = scopedAccounts.map((acc) => {
         const baseDate = acc.initialBalanceDate || '1970-01-01';
         const effectiveStart = periodStartISO > baseDate ? periodStartISO : baseDate;
 
-        // Saldo na abertura do período (se o período começar após a data base, é o saldo acumulado antes do período; caso contrário é o próprio saldo inicial datado)
         let openingBalance = round2(Number(acc.initialBalance) || 0);
         if (periodStartISO > baseDate) {
           const dayBefore = new Date(Date.UTC(
@@ -3620,14 +3718,23 @@
             Number(periodStartISO.slice(5, 7)) - 1,
             Number(periodStartISO.slice(8, 10)) - 1
           )).toISOString().slice(0, 10);
-          openingBalance = computeAccountBalanceAtDate(acc, allPaidRaw, dayBefore).balance;
+          openingBalance = computeAccountBalanceAtDate(acc, allRawTxs, dayBefore).balance;
         }
 
-        const pRows = allPaidRaw.filter((t) => t.date >= effectiveStart && t.date <= periodEndISO);
-        const inflows = round2(pRows.filter((t) => t.kind === 'income' && t.accountId === acc.id).reduce((s, t) => s + t.amount, 0));
-        const outflows = round2(pRows.filter((t) => t.kind === 'expense' && t.accountId === acc.id).reduce((s, t) => s + t.amount, 0));
-        const trIn = round2(pRows.filter((t) => t.kind === 'transfer' && t.toAccountId === acc.id).reduce((s, t) => s + t.amount, 0));
-        const trOut = round2(pRows.filter((t) => t.kind === 'transfer' && t.accountId === acc.id).reduce((s, t) => s + t.amount, 0));
+        const pRows = allRawTxs.filter((t) => t.date >= effectiveStart && t.date <= periodEndISO);
+        const isPaired = (t) => Boolean(t.transferPairId && t.pairedTxId);
+        const inflows = round2(pRows.filter((t) => !isPaired(t) && t.kind === 'income' && t.accountId === acc.id).reduce((s, t) => s + t.amount, 0));
+        const outflows = round2(pRows.filter((t) => !isPaired(t) && t.kind === 'expense' && t.accountId === acc.id).reduce((s, t) => s + t.amount, 0));
+        const trIn = round2(
+          pRows
+            .filter((t) => (t.kind === 'transfer' && t.toAccountId === acc.id) || (isPaired(t) && t.kind === 'income' && t.accountId === acc.id))
+            .reduce((s, t) => s + t.amount, 0)
+        );
+        const trOut = round2(
+          pRows
+            .filter((t) => (t.kind === 'transfer' && t.accountId === acc.id) || (isPaired(t) && t.kind === 'expense' && t.accountId === acc.id))
+            .reduce((s, t) => s + t.amount, 0)
+        );
         const netTr = round2(trIn - trOut);
         const closingBalance = periodEndISO < baseDate ? 0 : round2(openingBalance + inflows - outflows + netTr);
 
@@ -3846,11 +3953,11 @@
           head: [['Data', 'Tipo', 'Descrição', 'Conta', 'Categoria', 'Status', 'Valor']],
           body: rep.periodTxs.map((t) => [
             pdfSafeText(formatDateBR(t.date)),
-            pdfSafeText(t.kind === 'income' ? 'Entrada' : t.kind === 'transfer' ? 'Transf.' : 'Saída'),
+            pdfSafeText(t.isPairedTransfer || t.kind === 'transfer' ? 'Transf.' : t.kind === 'income' ? 'Entrada' : 'Saída'),
             pdfSafeText(t.description),
             pdfSafeText(t.kind === 'transfer' ? `${t.accountName} -> ${t.toAccountName}` : t.accountName),
             pdfSafeText(t.categoryName),
-            pdfSafeText(t.status === 'paid' ? 'Realizado' : 'Pendente'),
+            pdfSafeText(t.status === 'paid' ? 'Conciliado' : 'Não conciliado'),
             pdfSafeText(`${t.kind === 'income' ? '+' : t.kind === 'expense' ? '-' : ''}${formatBRL(t.amount)}`)
           ]),
           styles: { font: 'helvetica', fontSize: 7.2, cellPadding: 1.9 },
@@ -3885,7 +3992,7 @@
           <div class="h-44 flex flex-col items-center justify-center text-center rounded-xl bg-slate-50 dark:bg-slate-800/40 border border-dashed border-slate-200 dark:border-slate-700 p-4">
             <i data-lucide="pie-chart" class="w-6 h-6 text-slate-400 mb-1.5"></i>
             <p class="text-xs font-bold text-slate-500 dark:text-slate-400">
-              Nenhuma ${kind === 'income' ? 'receita realizada' : 'despesa realizada'} neste mês
+              Nenhuma ${kind === 'income' ? 'receita lançada' : 'despesa lançada'} neste mês
             </p>
             <button
               type="button"
@@ -4672,7 +4779,7 @@
                       <td class="py-1.5 px-2 font-semibold">${escapeHTML(t.description)}</td>
                       <td class="py-1.5 px-2">${t.kind === 'transfer' ? `${escapeHTML(t.accountName)} -> ${escapeHTML(t.toAccountName)}` : escapeHTML(t.accountName)}</td>
                       <td class="py-1.5 px-2">${escapeHTML(t.categoryName)}</td>
-                      <td class="py-1.5 px-2">${t.status === 'paid' ? 'Realizado' : 'Pendente'}</td>
+                      <td class="py-1.5 px-2">${t.status === 'paid' ? 'Conciliado' : 'Não conciliado'}</td>
                       <td class="py-1.5 px-2 text-right font-bold">${t.kind === 'income' ? '+' : t.kind === 'expense' ? '-' : ''}${formatBRL(t.amount)}</td>
                     </tr>
                   `).join('')}
@@ -7557,7 +7664,10 @@
                 accountId: firstAccId,
                 toAccountId: secondAccId,
                 categoryId: activeKind === 'transfer' ? '' : matchingCat,
-                status: 'paid',
+                transferPairId: '',
+                pairedTxId: '',
+                pairedAccountId: '',
+                status: 'pending',
                 fitid: '',
                 source: 'manual',
                 notes: ''
@@ -7646,32 +7756,52 @@
 
         const isCreate = UI.finTxModal.mode === 'create';
         const txId = isCreate ? generateId('tx_') : sanitizeSafeId(UI.finTxModal.data.id, 'tx_');
+        const existingTx = !isCreate ? (fin.transactions || []).find((t) => t.id === txId) : null;
+        const isPairedEdit = Boolean(existingTx && existingTx.transferPairId && existingTx.pairedTxId);
+
         const txObj = {
           id: txId,
-          kind,
-          subType,
+          kind: isPairedEdit ? existingTx.kind : kind,
+          subType: isPairedEdit ? 'regular' : subType,
           date: dateVal,
           ym: dateVal.slice(0, 7),
           amount,
           description,
-          accountId,
-          toAccountId,
-          categoryId,
+          accountId: isPairedEdit ? existingTx.accountId : accountId,
+          toAccountId: isPairedEdit ? '' : toAccountId,
+          categoryId: isPairedEdit ? '' : categoryId,
+          transferPairId: isPairedEdit ? existingTx.transferPairId : '',
+          pairedTxId: isPairedEdit ? existingTx.pairedTxId : '',
+          pairedAccountId: isPairedEdit ? existingTx.pairedAccountId : '',
           status,
           fitid: UI.finTxModal.data.fitid || '',
           source: UI.finTxModal.data.source || 'manual',
           notes
         };
 
+        let syncedPartnerAmount = false;
         const nextTxs = isCreate
           ? [...(fin.transactions || []), txObj]
-          : (fin.transactions || []).map((t) => (t.id === txId ? txObj : t));
+          : (fin.transactions || []).map((t) => {
+              if (t.id === txId) return txObj;
+              if (isPairedEdit && t.id === existingTx.pairedTxId && round2(t.amount) !== round2(amount)) {
+                syncedPartnerAmount = true;
+                return { ...t, amount };
+              }
+              return t;
+            });
 
         UI.finTxModal = null;
         await window.AppActions.persistFinanceState(
           { ...fin, transactions: nextTxs },
-          isCreate ? `Lançamento "${description}" (${formatBRL(amount)}) criado` : `Lançamento "${description}" atualizado`,
-          isCreate ? `Lançamento de ${formatBRL(amount)} salvo!` : 'Lançamento atualizado!'
+          isCreate
+            ? `Lançamento "${description}" (${formatBRL(amount)}) criado`
+            : `Lançamento "${description}" atualizado${syncedPartnerAmount ? ' (valor sincronizado na outra ponta da transferência)' : ''}`,
+          isCreate
+            ? `Lançamento de ${formatBRL(amount)} salvo como Não conciliado!`
+            : syncedPartnerAmount
+            ? `Lançamento atualizado e valor sincronizado (${formatBRL(amount)}) na outra ponta da transferência!`
+            : 'Lançamento atualizado!'
         );
       },
 
@@ -7686,8 +7816,84 @@
         );
         await window.AppActions.persistFinanceState(
           { ...fin, transactions: nextTxs },
-          `Status de "${target.description}" alterado para ${nextSt === 'paid' ? 'Realizado' : 'Pendente'}`,
-          `Marcado como ${nextSt === 'paid' ? 'Realizado / Pago' : 'Pendente'}!`
+          `Conciliação de "${target.description}" alterada para ${nextSt === 'paid' ? 'Conciliado' : 'Não conciliado'}`,
+          `Marcado como ${nextSt === 'paid' ? '✓ Conciliado' : '⏳ Não conciliado'}!`
+        );
+      },
+
+      async pairSelectedFinTxsAsTransfer() {
+        ensureFinanceSeededOnAccess(appState);
+        const visible = window.AppActions.getVisibleFinanceTransactions();
+        const selectedSet = new Set(Array.isArray(UI.finSelectedTxIds) ? UI.finSelectedTxIds : []);
+        const chosen = visible.filter((t) => selectedSet.has(t.id));
+        const check = evaluateTransferPairCandidate(chosen);
+        if (!check.canPair) {
+          showToast(check.reason || 'Seleção inválida para amarrar transferência.', 'error');
+          return;
+        }
+
+        const fin = normalizeFinanceState(appState.finance, UI.todayISO);
+        const { outTx, inTx } = check;
+        const newPairId = generateId('pair_');
+
+        const nextTxs = (fin.transactions || []).map((t) => {
+          if (t.id === outTx.id) {
+            return {
+              ...t,
+              subType: 'regular',
+              categoryId: '',
+              transferPairId: newPairId,
+              pairedTxId: inTx.id,
+              pairedAccountId: inTx.accountId
+            };
+          }
+          if (t.id === inTx.id) {
+            return {
+              ...t,
+              subType: 'regular',
+              categoryId: '',
+              transferPairId: newPairId,
+              pairedTxId: outTx.id,
+              pairedAccountId: outTx.accountId
+            };
+          }
+          return t;
+        });
+
+        UI.finSelectedTxIds = [];
+        await window.AppActions.persistFinanceState(
+          { ...fin, transactions: nextTxs },
+          `Transferência amarrada (${formatBRL(outTx.amount)}: ${outTx.accountName} → ${inTx.accountName})`,
+          `Transferência vinculada com sucesso (${outTx.accountName} → ${inTx.accountName} • ${formatBRL(outTx.amount)})!`
+        );
+      },
+
+      async unlinkFinTxTransferPair(txId, closeModalAfter = false) {
+        ensureFinanceSeededOnAccess(appState);
+        const fin = normalizeFinanceState(appState.finance, UI.todayISO);
+        const target = (fin.transactions || []).find((t) => t.id === txId);
+        if (!target || !target.transferPairId) return;
+
+        const pairId = target.transferPairId;
+        const nextTxs = (fin.transactions || []).map((t) => {
+          if (t.transferPairId === pairId || t.id === target.pairedTxId || t.id === txId) {
+            return {
+              ...t,
+              transferPairId: '',
+              pairedTxId: '',
+              pairedAccountId: ''
+            };
+          }
+          return t;
+        });
+
+        if (closeModalAfter) {
+          UI.finTxModal = null;
+        }
+        await window.AppActions.persistFinanceState(
+          { ...fin, transactions: nextTxs },
+          `Vínculo de transferência desfeito (${formatBRL(target.amount)})`,
+          'Transferência desvinculada! Os dois lançamentos voltaram a ser Entrada e Saída independentes.'
         );
       },
 
@@ -7699,11 +7905,17 @@
             return false;
           }
           if (UI.finTxMonthFilter !== 'all' && t.ym !== UI.finTxMonthFilter) return false;
-          if (UI.finKindFilter !== 'all' && t.kind !== UI.finKindFilter) return false;
+          if (UI.finKindFilter !== 'all') {
+            if (UI.finKindFilter === 'transfer') {
+              if (t.kind !== 'transfer' && !t.isPairedTransfer) return false;
+            } else {
+              if (t.isPairedTransfer || t.kind !== UI.finKindFilter) return false;
+            }
+          }
           if (UI.finStatusFilter !== 'all' && t.status !== UI.finStatusFilter) return false;
-          if (UI.finCategoryFilter !== 'all' && t.categoryId !== UI.finCategoryFilter) return false;
+          if (UI.finCategoryFilter !== 'all' && (t.isPairedTransfer || t.categoryId !== UI.finCategoryFilter)) return false;
           if (q) {
-            const hay = `${t.description} ${t.accountName} ${t.toAccountName} ${t.categoryName} ${formatDateBR(t.date)} ${t.notes}`.toLowerCase();
+            const hay = `${t.description} ${t.accountName} ${t.toAccountName} ${t.pairedAccountName || ''} ${t.categoryName} ${formatDateBR(t.date)} ${t.notes}`.toLowerCase();
             if (!hay.includes(q)) return false;
           }
           return true;
@@ -7770,9 +7982,17 @@
             ensureFinanceSeededOnAccess(appState);
             const fin = normalizeFinanceState(appState.finance, UI.todayISO);
             const removeIdSet = new Set(targets.map((t) => t.id));
-            const nextTxs = (fin.transactions || []).filter((t) => !removeIdSet.has(t.id));
+            let unlinkedCount = 0;
+            const nextTxs = (fin.transactions || [])
+              .filter((t) => !removeIdSet.has(t.id))
+              .map((t) => {
+                if (t.pairedTxId && removeIdSet.has(t.pairedTxId)) {
+                  unlinkedCount += 1;
+                  return { ...t, transferPairId: '', pairedTxId: '', pairedAccountId: '' };
+                }
+                return t;
+              });
 
-            // Limpa eventuais referências launchedTxId em gastos fixos caso algum lançamento fixo tenha sido removido
             const nextBudgets = { ...(fin.budgets || {}) };
             Object.entries(nextBudgets).forEach(([ymKey, bVal]) => {
               if (!bVal || !Array.isArray(bVal.fixedExpenses)) return;
@@ -7790,7 +8010,9 @@
             await window.AppActions.persistFinanceState(
               { ...fin, transactions: nextTxs, budgets: nextBudgets },
               `Exclusão em massa de ${targets.length} lançamento(s)`,
-              `${targets.length} lançamento(s) excluído(s) com sucesso!`
+              unlinkedCount > 0
+                ? `${targets.length} lançamento(s) excluído(s) (${unlinkedCount} contrapartida(s) desvinculada(s) automaticamente).`
+                : `${targets.length} lançamento(s) excluído(s) com sucesso!`
             );
           }
         };
@@ -7802,14 +8024,23 @@
         const fin = normalizeFinanceState(appState.finance, UI.todayISO);
         const tx = (fin.transactions || []).find((t) => t.id === txId);
         if (!tx) return;
+        const hasPartner = Boolean(tx.transferPairId && tx.pairedTxId);
 
         UI.confirmModal = {
           title: `Excluir "${tx.description}"?`,
-          message: `O lançamento de ${formatBRL(tx.amount)} (${formatDateBR(tx.date)}) será removido permanentemente.`,
+          message: hasPartner
+            ? `O lançamento de ${formatBRL(tx.amount)} (${formatDateBR(tx.date)}) está vinculado como transferência. Ao excluí-lo, a outra ponta permanecerá na conta dela e será desvinculada automaticamente.`
+            : `O lançamento de ${formatBRL(tx.amount)} (${formatDateBR(tx.date)}) será removido permanentemente.`,
           confirmLabel: 'Sim, excluir lançamento',
           onConfirm: async () => {
             UI.confirmModal = null;
-            const nextTxs = (fin.transactions || []).filter((t) => t.id !== txId);
+            const nextTxs = (fin.transactions || [])
+              .filter((t) => t.id !== txId)
+              .map((t) =>
+                t.pairedTxId === txId
+                  ? { ...t, transferPairId: '', pairedTxId: '', pairedAccountId: '' }
+                  : t
+              );
             const nextBudgets = { ...(fin.budgets || {}) };
             Object.entries(nextBudgets).forEach(([ymKey, bVal]) => {
               if (!bVal || !Array.isArray(bVal.fixedExpenses)) return;
@@ -7824,7 +8055,7 @@
             await window.AppActions.persistFinanceState(
               { ...fin, transactions: nextTxs, budgets: nextBudgets },
               `Lançamento "${tx.description}" removido`,
-              'Lançamento removido.'
+              hasPartner ? 'Lançamento removido e outra ponta da transferência desvinculada.' : 'Lançamento removido.'
             );
           }
         };
@@ -8239,7 +8470,7 @@
           accountId: fromAccountId,
           toAccountId,
           categoryId: '',
-          status: 'paid',
+          status: 'pending',
           fitid: '',
           source: 'manual',
           notes
@@ -8428,7 +8659,7 @@
             accountId: fe.accountId || fin.accounts[0]?.id || '',
             toAccountId: '',
             categoryId: fe.categoryId || '',
-            status: 'paid',
+            status: 'pending',
             fitid: '',
             source: 'fixed_expense',
             notes: `Gasto fixo mensal (${formatYMShort(ym)})`
@@ -8594,14 +8825,14 @@
         const rows = rep.periodTxs.map((t) => [
           formatDateBR(t.date),
           formatYMShort(t.ym),
-          escapeCSVCell(kindMap[t.kind] || t.kind),
-          escapeCSVCell(getTxSubTypeLabel(t.subType) || 'Normal'),
+          escapeCSVCell(t.isPairedTransfer ? `Transferência Vinculada (${t.kind === 'expense' ? 'Saída' : 'Entrada'})` : (kindMap[t.kind] || t.kind)),
+          escapeCSVCell(t.isPairedTransfer ? 'Par Vinculado' : (getTxSubTypeLabel(t.subType) || 'Normal')),
           escapeCSVCell(t.description || ''),
           escapeCSVCell(t.accountName || ''),
-          escapeCSVCell(t.toAccountName || ''),
+          escapeCSVCell(t.isPairedTransfer ? t.pairedAccountName : (t.toAccountName || '')),
           t.accountExcluded ? 'Sim' : 'Não',
           escapeCSVCell(t.categoryName || ''),
-          t.status === 'paid' ? 'Realizado' : 'Pendente',
+          t.status === 'paid' ? 'Conciliado' : 'Não conciliado',
           t.source === 'ofx' ? 'OFX' : t.source === 'fixed_expense' ? 'Gasto Fixo' : 'Manual',
           (t.kind === 'expense' ? -t.amount : t.amount).toFixed(2).replace('.', ',')
         ]);
@@ -9781,7 +10012,7 @@
                       <th class="py-3 px-4">${isPay ? 'Banco / Credor' : 'Cliente'}</th>
                       <th class="py-3 px-4">Contrato & Parcela</th>
                       <th class="py-3 px-4 text-right">Valor</th>
-                      <th class="py-3 px-4 text-center">Status</th>
+                      <th class="py-3 px-4 text-center">Conciliação</th>
                       <th class="py-3 px-4">${isPay ? 'Pago em' : 'Recebido em'}</th>
                       <th class="py-3 px-4">Observação</th>
                       <th class="py-3 px-4 text-right">Ações</th>
@@ -10432,18 +10663,18 @@
 
               <div class="grid grid-cols-1 sm:grid-cols-4 gap-3.5 tabular-nums">
                 <div class="p-4 rounded-xl bg-emerald-50/60 dark:bg-emerald-950/25 border border-emerald-200/70 dark:border-emerald-900/60">
-                  <span class="text-[11px] font-extrabold uppercase text-emerald-800 dark:text-emerald-300 block">Receitas Realizadas</span>
+                  <span class="text-[11px] font-extrabold uppercase text-emerald-800 dark:text-emerald-300 block">Receitas do Mês</span>
                   <strong class="text-xl font-extrabold text-emerald-700 dark:text-emerald-300 mt-1 block">+${formatBRL(ov.monthIncome)}</strong>
                   <span class="text-[11px] text-slate-500 mt-0.5 block">
-                    ${ov.monthPendingIncome > 0 ? `Previsto: +${formatBRL(ov.monthPendingIncome)}` : 'Contas no orçamento'}
+                    ${ov.monthPendingIncome > 0 ? `Não conciliado: +${formatBRL(ov.monthPendingIncome)}` : '100% conciliado no mês'}
                   </span>
                 </div>
 
                 <div class="p-4 rounded-xl bg-rose-50/60 dark:bg-rose-950/25 border border-rose-200/70 dark:border-rose-900/60">
-                  <span class="text-[11px] font-extrabold uppercase text-rose-800 dark:text-rose-300 block">Despesas Realizadas</span>
+                  <span class="text-[11px] font-extrabold uppercase text-rose-800 dark:text-rose-300 block">Despesas do Mês</span>
                   <strong class="text-xl font-extrabold text-rose-700 dark:text-rose-300 mt-1 block">-${formatBRL(ov.monthExpense)}</strong>
                   <span class="text-[11px] text-slate-500 mt-0.5 block">
-                    ${ov.monthPendingExpense > 0 ? `Pendente: -${formatBRL(ov.monthPendingExpense)}` : 'Saídas pagas no mês'}
+                    ${ov.monthPendingExpense > 0 ? `Não conciliado: -${formatBRL(ov.monthPendingExpense)}` : '100% conciliado no mês'}
                   </span>
                 </div>
 
@@ -10482,7 +10713,7 @@
                     <span class="w-2.5 h-2.5 rounded-full bg-emerald-500"></span>
                     ${escapeHTML(w.title)}
                   </h4>
-                  <p class="text-[11px] text-slate-500">Distribuição das entradas pagas em ${formatYMShort(ov.targetYM)}</p>
+                  <p class="text-[11px] text-slate-500">Distribuição das entradas em ${formatYMShort(ov.targetYM)}</p>
                 </div>
                 ${renderWidgetControls(w)}
               </div>
@@ -10500,7 +10731,7 @@
                     <span class="w-2.5 h-2.5 rounded-full bg-rose-500"></span>
                     ${escapeHTML(w.title)}
                   </h4>
-                  <p class="text-[11px] text-slate-500">Distribuição das saídas pagas em ${formatYMShort(ov.targetYM)}</p>
+                  <p class="text-[11px] text-slate-500">Distribuição das saídas em ${formatYMShort(ov.targetYM)}</p>
                 </div>
                 ${renderWidgetControls(w)}
               </div>
@@ -10790,26 +11021,42 @@
           return false;
         }
         if (UI.finTxMonthFilter !== 'all' && t.ym !== UI.finTxMonthFilter) return false;
-        if (UI.finKindFilter !== 'all' && t.kind !== UI.finKindFilter) return false;
+        if (UI.finKindFilter !== 'all') {
+          if (UI.finKindFilter === 'transfer') {
+            if (t.kind !== 'transfer' && !t.isPairedTransfer) return false;
+          } else {
+            if (t.isPairedTransfer || t.kind !== UI.finKindFilter) return false;
+          }
+        }
         if (UI.finStatusFilter !== 'all' && t.status !== UI.finStatusFilter) return false;
-        if (UI.finCategoryFilter !== 'all' && t.categoryId !== UI.finCategoryFilter) return false;
+        if (UI.finCategoryFilter !== 'all' && (t.isPairedTransfer || t.categoryId !== UI.finCategoryFilter)) return false;
         if (q) {
-          const hay = `${t.description} ${t.accountName} ${t.toAccountName} ${t.categoryName} ${formatDateBR(t.date)} ${t.notes}`.toLowerCase();
+          const hay = `${t.description} ${t.accountName} ${t.toAccountName} ${t.pairedAccountName || ''} ${t.categoryName} ${formatDateBR(t.date)} ${t.notes}`.toLowerCase();
           if (!hay.includes(q)) return false;
         }
         return true;
       });
 
+      // Entradas e Saídas operacionais no filtro (Conciliados + Não conciliados, excluindo transferências na visão geral e mantendo fluxo da conta quando filtrada)
       const sumIn = round2(
         filtered
-          .filter((t) => t.status === 'paid' && (t.kind === 'income' || (selectedAcc && t.kind === 'transfer' && t.toAccountId === selectedAcc.id)))
+          .filter((t) =>
+            !t.beforeFromInitDate &&
+            ((!t.isPairedTransfer && t.kind === 'income' && t.subType !== 'adjustment') ||
+              (selectedAcc && ((t.kind === 'transfer' && t.toAccountId === selectedAcc.id) || (t.isPairedTransfer && t.kind === 'income' && t.accountId === selectedAcc.id))))
+          )
           .reduce((s, t) => s + t.amount, 0)
       );
       const sumOut = round2(
         filtered
-          .filter((t) => t.status === 'paid' && (t.kind === 'expense' || (selectedAcc && t.kind === 'transfer' && t.accountId === selectedAcc.id)))
+          .filter((t) =>
+            !t.beforeFromInitDate &&
+            ((!t.isPairedTransfer && t.kind === 'expense' && t.subType !== 'adjustment') ||
+              (selectedAcc && ((t.kind === 'transfer' && t.accountId === selectedAcc.id) || (t.isPairedTransfer && t.kind === 'expense' && t.accountId === selectedAcc.id))))
+          )
           .reduce((s, t) => s + t.amount, 0)
       );
+      const unreconciledInFilter = filtered.filter((t) => t.status === 'pending').length;
 
       return `
         <div class="space-y-5">
@@ -10923,9 +11170,9 @@
               </select>
 
               <select onchange="AppActions.setUI('finStatusFilter', this.value)" class="px-3 py-2 rounded-xl text-xs font-bold bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
-                <option value="all" ${UI.finStatusFilter === 'all' ? 'selected' : ''}>Status: Todos</option>
-                <option value="paid" ${UI.finStatusFilter === 'paid' ? 'selected' : ''}>Realizados / Pagos</option>
-                <option value="pending" ${UI.finStatusFilter === 'pending' ? 'selected' : ''}>Pendentes / Previstos</option>
+                <option value="all" ${UI.finStatusFilter === 'all' ? 'selected' : ''}>Conciliação: Todos</option>
+                <option value="paid" ${UI.finStatusFilter === 'paid' ? 'selected' : ''}>✓ Conciliados</option>
+                <option value="pending" ${UI.finStatusFilter === 'pending' ? 'selected' : ''}>⏳ Não conciliados</option>
               </select>
 
               <input
@@ -10939,7 +11186,10 @@
             </div>
 
             <div class="pt-2 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 tabular-nums">
-              <span>Exibindo <strong>${filtered.length > (Number(UI.finTxRenderLimit) || DEFAULT_PAGE_LIMIT) ? `${Math.min(filtered.length, Number(UI.finTxRenderLimit) || DEFAULT_PAGE_LIMIT)} de ${filtered.length}` : filtered.length}</strong> lançamento(s)</span>
+              <span>
+                Exibindo <strong>${filtered.length > (Number(UI.finTxRenderLimit) || DEFAULT_PAGE_LIMIT) ? `${Math.min(filtered.length, Number(UI.finTxRenderLimit) || DEFAULT_PAGE_LIMIT)} de ${filtered.length}` : filtered.length}</strong> lançamento(s)
+                ${unreconciledInFilter > 0 ? `<span class="ml-1.5 px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 dark:bg-amber-950/70 dark:text-amber-300 border border-amber-200 dark:border-amber-800 font-bold text-[11px]">${unreconciledInFilter} não conciliado(s)</span>` : ''}
+              </span>
               <div class="flex flex-wrap items-center gap-4">
                 <span>Entradas no filtro: <strong class="text-emerald-600 dark:text-emerald-400">+${formatBRL(sumIn)}</strong></span>
                 <span>Saídas no filtro: <strong class="text-rose-600 dark:text-rose-400">-${formatBRL(sumOut)}</strong></span>
@@ -10968,25 +11218,64 @@
             const allVisibleChecked = renderedIds.length > 0 && selectedRenderedCount === renderedIds.length;
             const someVisibleChecked = selCount > 0 && !allVisibleChecked;
             const selTotalAmount = round2(selectedVisible.reduce((s, x) => s + x.amount, 0));
+            const pairCheck = selCount === 2 ? evaluateTransferPairCandidate(selectedVisible) : null;
 
             return `
-              <!-- BARRA DE SELEÇÃO & EXCLUSÃO EM MASSA (APENAS LANÇAMENTOS VISÍVEIS NO FILTRO ATUAL) -->
+              <!-- BARRA DE SELEÇÃO MÚLTIPLA: AMARRAR TRANSFERÊNCIA (QUANDO 2 SELECIONADOS) & EXCLUSÃO EM MASSA -->
               ${selCount > 0 ? `
-                <div class="bg-rose-50/95 dark:bg-rose-950/45 border border-rose-200 dark:border-rose-800/80 rounded-2xl px-4 py-3 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3 tabular-nums">
+                <div class="${pairCheck && pairCheck.canPair ? 'bg-indigo-50/95 dark:bg-indigo-950/45 border-indigo-300 dark:border-indigo-800/80' : 'bg-rose-50/95 dark:bg-rose-950/45 border-rose-200 dark:border-rose-800/80'} border rounded-2xl px-4 py-3 shadow-sm flex flex-col lg:flex-row lg:items-center justify-between gap-3 tabular-nums transition-colors">
                   <div class="flex flex-wrap items-center gap-2.5 text-xs">
-                    <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-rose-600 text-white font-extrabold">
+                    <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full ${pairCheck && pairCheck.canPair ? 'bg-indigo-600' : 'bg-rose-600'} text-white font-extrabold">
                       <i data-lucide="check-circle-2" class="w-3.5 h-3.5"></i>
                       ${selCount} selecionado(s)
                     </span>
-                    <span class="font-bold text-rose-950 dark:text-rose-100">
-                      Soma marcada: <strong>${formatBRL(selTotalAmount)}</strong>
-                    </span>
-                    <span class="text-[11px] text-rose-800/80 dark:text-rose-300/80">
-                      (somente itens visíveis no filtro atual)
-                    </span>
+                    ${pairCheck && pairCheck.canPair ? `
+                      <span class="font-bold text-indigo-950 dark:text-indigo-100">
+                        Par compatível: <strong>${escapeHTML(pairCheck.outTx.accountName)} → ${escapeHTML(pairCheck.inTx.accountName)} (${formatBRL(pairCheck.outTx.amount)})</strong>
+                      </span>
+                    ` : `
+                      <span class="font-bold text-rose-950 dark:text-rose-100">
+                        Soma marcada: <strong>${formatBRL(selTotalAmount)}</strong>
+                      </span>
+                      ${pairCheck && !pairCheck.canPair ? `
+                        <span class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-white/80 dark:bg-slate-900/80 border border-amber-300 dark:border-amber-800 text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+                          <i data-lucide="info" class="w-3.5 h-3.5 shrink-0"></i>
+                          ${escapeHTML(pairCheck.reason)}
+                        </span>
+                      ` : `
+                        <span class="text-[11px] text-rose-800/80 dark:text-rose-300/80">
+                          (somente itens visíveis no filtro atual)
+                        </span>
+                      `}
+                    `}
                   </div>
 
-                  <div class="flex items-center gap-2">
+                  <div class="flex flex-wrap items-center gap-2">
+                    ${selCount === 2 ? (
+                      pairCheck && pairCheck.canPair ? `
+                        <button
+                          type="button"
+                          onclick="AppActions.pairSelectedFinTxsAsTransfer()"
+                          title="Amarrar estes 2 lançamentos como Transferência entre ${escapeHTML(pairCheck.outTx.accountName)} e ${escapeHTML(pairCheck.inTx.accountName)}"
+                          class="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-extrabold shadow-xs cursor-pointer"
+                        >
+                          <i data-lucide="arrow-left-right" class="w-3.5 h-3.5"></i>
+                          Fazer transferência
+                        </button>
+                      ` : `
+                        <span title="${escapeHTML(pairCheck?.reason || 'Selecione 1 entrada e 1 saída de mesmo valor em contas diferentes')}" class="inline-flex">
+                          <button
+                            type="button"
+                            disabled
+                            class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-slate-200/90 dark:bg-slate-800 text-slate-400 dark:text-slate-500 border border-slate-300 dark:border-slate-700 text-xs font-extrabold cursor-not-allowed"
+                          >
+                            <i data-lucide="arrow-left-right" class="w-3.5 h-3.5"></i>
+                            Fazer transferência
+                          </button>
+                        </span>
+                      `
+                    ) : ''}
+
                     <button
                       type="button"
                       onclick="AppActions.clearFinTxSelection()"
@@ -11082,16 +11371,28 @@
                           <button
                             type="button"
                             onclick="AppActions.toggleFinTxStatus('${t.id}')"
+                            title="Clique para alternar entre Conciliado e Não conciliado"
                             class="px-2.5 py-1 rounded-full text-[11px] font-extrabold cursor-pointer ${
                               t.status === 'paid'
                                 ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-950/70 dark:text-emerald-300 dark:border-emerald-800'
                                 : 'bg-amber-50 text-amber-700 border border-amber-200 dark:bg-amber-950/70 dark:text-amber-300 dark:border-amber-800'
                             }"
                           >
-                            ${t.status === 'paid' ? '✓ Realizado' : '⏳ Pendente'}
+                            ${t.status === 'paid' ? '✓ Conciliado' : '⏳ Não conciliado'}
                           </button>
 
                           <div class="inline-flex items-center gap-1.5">
+                            ${t.isPairedTransfer ? `
+                              <button
+                                type="button"
+                                onclick="AppActions.unlinkFinTxTransferPair('${t.id}')"
+                                class="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 text-[10px] font-extrabold cursor-pointer"
+                                title="Desvincular transferência (voltar a Entrada/Saída normal)"
+                              >
+                                <i data-lucide="unlink" class="w-3.5 h-3.5"></i>
+                                <span>Desvincular</span>
+                              </button>
+                            ` : ''}
                             <button type="button" onclick="AppActions.openFinTxModal('${t.id}')" class="p-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300 cursor-pointer" title="Editar">
                               <i data-lucide="edit-3" class="w-3.5 h-3.5"></i>
                             </button>
@@ -11176,7 +11477,10 @@
                               ${t.accountExcluded ? `<span class="ml-1 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300 text-[9px] font-extrabold">Fora Orç.</span>` : ''}
                             </td>
                             <td class="py-3 px-4">
-                              <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold border ${catTh.badge}">
+                              <span
+                                class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold border ${catTh.badge}"
+                                ${t.isPairedTransfer && t.pairedDate ? `title="Transferência vinculada com ${escapeHTML(t.pairedAccountName)} (${formatDateBR(t.pairedDate)})"` : ''}
+                              >
                                 ${escapeHTML(t.categoryName)}
                               </span>
                             </td>
@@ -11184,19 +11488,29 @@
                               <button
                                 type="button"
                                 onclick="AppActions.toggleFinTxStatus('${t.id}')"
-                                title="Clique para alternar entre Realizado e Pendente"
-                                class="px-2.5 py-0.5 rounded-full text-[11px] font-extrabold cursor-pointer ${
+                                title="Clique para alternar entre Conciliado e Não conciliado"
+                                class="px-2.5 py-0.5 rounded-full text-[11px] font-extrabold cursor-pointer whitespace-nowrap ${
                                   t.status === 'paid'
                                     ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-950/70 dark:text-emerald-300 dark:border-emerald-800'
                                     : 'bg-amber-50 text-amber-700 border border-amber-200 dark:bg-amber-950/70 dark:text-amber-300 dark:border-amber-800'
                                 }"
                               >
-                                ${t.status === 'paid' ? '✓ Realizado' : '⏳ Pendente'}
+                                ${t.status === 'paid' ? '✓ Conciliado' : '⏳ Não conciliado'}
                               </button>
                             </td>
                             <td class="py-3 px-4 text-right font-extrabold ${amtCls} whitespace-nowrap text-sm">${prefix}${formatBRL(t.amount)}</td>
                             <td class="py-3 px-4 text-right whitespace-nowrap">
                               <div class="inline-flex items-center gap-1">
+                                ${t.isPairedTransfer ? `
+                                  <button
+                                    type="button"
+                                    onclick="AppActions.unlinkFinTxTransferPair('${t.id}')"
+                                    class="p-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-300 cursor-pointer"
+                                    title="Desvincular transferência"
+                                  >
+                                    <i data-lucide="unlink" class="w-3.5 h-3.5"></i>
+                                  </button>
+                                ` : ''}
                                 <button type="button" onclick="AppActions.openFinTxModal('${t.id}')" class="p-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300 cursor-pointer" title="Editar">
                                   <i data-lucide="edit-3" class="w-3.5 h-3.5"></i>
                                 </button>
@@ -11308,6 +11622,15 @@
                       <span class="text-[11px] text-slate-500 mt-1 block">
                         Saldo inicial: <strong>${formatBRL(acc.initialBalance)}</strong> em <strong>${formatDateBR(acc.initialBalanceDate)}</strong>
                       </span>
+                      ${acc.unreconciledCount > 0 ? `
+                        <span class="inline-flex items-center gap-1 mt-1.5 px-2 py-0.5 rounded-full bg-amber-100/80 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 text-[10px] font-extrabold">
+                          ⏳ ${acc.unreconciledCount} lançamento(s) não conciliado(s)
+                        </span>
+                      ` : `
+                        <span class="inline-flex items-center gap-1 mt-1.5 text-emerald-600 dark:text-emerald-400 text-[10px] font-extrabold">
+                          ✓ Extrato conciliado
+                        </span>
+                      `}
                     </div>
 
                     <div class="grid grid-cols-3 gap-2 text-xs">
@@ -11718,13 +12041,13 @@
           <!-- 1. BALANÇO GERAL DO PERÍODO -->
           <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4 tabular-nums">
             <div class="bg-white dark:bg-slate-900 rounded-2xl p-5 border border-slate-200/80 dark:border-slate-800 shadow-sm">
-              <span class="text-xs font-bold uppercase text-slate-400 block">Entradas Realizadas</span>
+              <span class="text-xs font-bold uppercase text-slate-400 block">Entradas do Período</span>
               <strong class="text-2xl font-extrabold text-emerald-600 dark:text-emerald-400 mt-1 block">+${formatBRL(rep.totalIncome)}</strong>
               <span class="text-[11px] text-slate-500 mt-1 block">${rep.incomeCategoriesRows.reduce((s, x) => s + x.count, 0)} lançamento(s) de receita</span>
             </div>
 
             <div class="bg-white dark:bg-slate-900 rounded-2xl p-5 border border-slate-200/80 dark:border-slate-800 shadow-sm">
-              <span class="text-xs font-bold uppercase text-slate-400 block">Saídas Realizadas</span>
+              <span class="text-xs font-bold uppercase text-slate-400 block">Saídas do Período</span>
               <strong class="text-2xl font-extrabold text-rose-600 dark:text-rose-400 mt-1 block">-${formatBRL(rep.totalExpense)}</strong>
               <span class="text-[11px] text-slate-500 mt-1 block">${rep.expenseCategoriesRows.reduce((s, x) => s + x.count, 0)} lançamento(s) de despesa</span>
             </div>
@@ -13614,6 +13937,8 @@
         const d = UI.finTxModal.data;
         const fin = normalizeFinanceState(appState.finance, UI.todayISO) || createDefaultFinanceState(UI.todayISO);
         const isTr = d.kind === 'transfer';
+        const isPaired = Boolean(d.transferPairId && d.pairedTxId);
+        const partnerAccObj = isPaired ? (fin.accounts || []).find((a) => a.id === d.pairedAccountId) : null;
         const isRefund = d.subType === 'refund';
         const filteredCats = (fin.categories || []).filter((c) =>
           d.kind === 'income'
@@ -13635,10 +13960,31 @@
               </div>
 
               <form onsubmit="AppActions.submitFinTxModal(event)" class="p-6 space-y-4">
+                ${isPaired ? `
+                  <div class="p-3.5 rounded-xl bg-indigo-50/80 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">
+                    <div class="space-y-0.5">
+                      <strong class="font-extrabold text-indigo-900 dark:text-indigo-200 block">
+                        ⇄ Lançamento amarrado como Transferência
+                      </strong>
+                      <span class="text-[11px] text-indigo-800/85 dark:text-indigo-300/85 block">
+                        Vinculado com <strong>${escapeHTML(partnerAccObj?.name || 'Outra Conta')}</strong>. Alterar o valor atualizará as duas pontas automaticamente.
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onclick="AppActions.unlinkFinTxTransferPair('${d.id}', true)"
+                      class="shrink-0 inline-flex items-center justify-center gap-1 px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-indigo-300 dark:border-indigo-700 text-indigo-700 dark:text-indigo-300 font-extrabold cursor-pointer hover:bg-indigo-100/60"
+                    >
+                      <i data-lucide="unlink" class="w-3.5 h-3.5"></i>
+                      Desvincular
+                    </button>
+                  </div>
+                ` : ''}
+
                 <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
                     <label class="block text-xs font-bold mb-1">Natureza do Lançamento *</label>
-                    <select id="ftx-kind" onchange="AppActions.onFinTxModalKindChange(this.value)" class="w-full px-3 py-2.5 rounded-xl text-xs font-extrabold bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+                    <select id="ftx-kind" ${isPaired ? 'disabled title="Desvincule a transferência antes de alterar a natureza"' : ''} onchange="AppActions.onFinTxModalKindChange(this.value)" class="w-full px-3 py-2.5 rounded-xl text-xs font-extrabold bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 disabled:opacity-60">
                       <option value="expense" ${d.kind === 'expense' ? 'selected' : ''}>Saída (Despesa)</option>
                       <option value="income" ${d.kind === 'income' ? 'selected' : ''}>Entrada (Receita)</option>
                       <option value="transfer" ${d.kind === 'transfer' ? 'selected' : ''}>Transferência entre Contas</option>
@@ -13663,14 +14009,14 @@
                   </div>
 
                   <div>
-                    <label class="block text-xs font-bold mb-1">Situação</label>
+                    <label class="block text-xs font-bold mb-1">Conciliação</label>
                     <select id="ftx-status" class="w-full px-3 py-2.5 rounded-xl text-xs font-bold bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
-                      <option value="paid" ${d.status !== 'pending' ? 'selected' : ''}>Realizado / Pago</option>
-                      <option value="pending" ${d.status === 'pending' ? 'selected' : ''}>Pendente / Previsto</option>
+                      <option value="pending" ${d.status === 'pending' ? 'selected' : ''}>⏳ Não conciliado</option>
+                      <option value="paid" ${d.status !== 'pending' ? 'selected' : ''}>✓ Conciliado</option>
                     </select>
                   </div>
 
-                  ${!isTr ? `
+                  ${!isTr && !isPaired ? `
                     <div class="col-span-2 sm:col-span-1">
                       <label class="block text-xs font-bold mb-1">Classificação</label>
                       <select id="ftx-subtype" onchange="AppActions.onFinTxModalKindChange(document.getElementById('ftx-kind')?.value || '${d.kind}')" class="w-full px-3 py-2.5 rounded-xl text-xs font-bold bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
@@ -13685,7 +14031,7 @@
                 <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
                     <label class="block text-xs font-bold mb-1">${isTr ? 'Conta de Origem (Sai de) *' : 'Conta Bancária *'}</label>
-                    <select id="ftx-acc" class="w-full px-3 py-2.5 rounded-xl text-xs font-bold bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+                    <select id="ftx-acc" ${isPaired ? 'disabled title="Desvincule a transferência antes de mudar a conta"' : ''} class="w-full px-3 py-2.5 rounded-xl text-xs font-bold bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 disabled:opacity-60">
                       ${(fin.accounts || []).map((a) => `<option value="${a.id}" ${d.accountId === a.id ? 'selected' : ''}>${escapeHTML(a.name)}${a.excludeFromBudget ? ' [Fora Orç.]' : ''}</option>`).join('')}
                     </select>
                   </div>
@@ -13696,6 +14042,13 @@
                       <select id="ftx-to-acc" class="w-full px-3 py-2.5 rounded-xl text-xs font-bold bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
                         ${(fin.accounts || []).map((a) => `<option value="${a.id}" ${d.toAccountId === a.id ? 'selected' : ''}>${escapeHTML(a.name)}${a.excludeFromBudget ? ' [Fora Orç.]' : ''}</option>`).join('')}
                       </select>
+                    </div>
+                  ` : isPaired ? `
+                    <div>
+                      <label class="block text-xs font-bold mb-1">Contraparte da Transferência</label>
+                      <div class="px-3 py-2.5 rounded-xl text-xs font-extrabold bg-indigo-50/70 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 text-indigo-800 dark:text-indigo-200 truncate">
+                        ${d.kind === 'expense' ? '⇄ Vai para: ' : '⇄ Vem de: '}${escapeHTML(partnerAccObj?.name || 'Outra Conta')}
+                      </div>
                     </div>
                   ` : `
                     <div>
