@@ -1,8 +1,8 @@
 // ============================================================================
-// AgiControl v1.1.1 — Orquestrador Principal (renderApp, Eventos & Bootstrap)
+// AgiControl v1.1.2 — Orquestrador Principal (renderApp, Eventos & Bootstrap)
 // ============================================================================
-import { renderAgiControlLogoSVG } from './config.js?v=1.1.1';
-import { escapeHTML, formatYMShort } from './utils.js?v=1.1.1';
+import { APP_VERSION, renderAgiControlLogoSVG } from './config.js?v=1.1.2';
+import { escapeHTML, formatYMShort } from './utils.js?v=1.1.2';
 import {
   UI,
   session,
@@ -14,17 +14,17 @@ import {
   getActiveContextEntityId,
   updateMobileHeaderOnScroll,
   updateNavTabsScrollArrows
-} from './state.js?v=1.1.1';
-import { computePortfolio } from './engine-loans.js?v=1.1.1';
-import { computeFinanceOverview } from './engine-finance.js?v=1.1.1';
-import { initFirebaseEngine } from './firebase-sync.js?v=1.1.1';
+} from './state.js?v=1.1.2';
+import { computePortfolio } from './engine-loans.js?v=1.1.2';
+import { computeFinanceOverview } from './engine-finance.js?v=1.1.2';
+import { initFirebaseEngine } from './firebase-sync.js?v=1.1.2';
 import {
   renderDashboardTab,
   renderClientsTab,
   renderScheduleTab,
   renderReportsTab,
   renderSimulatorTab
-} from './ui-loans.js?v=1.1.1';
+} from './ui-loans.js?v=1.1.2';
 import {
   renderFinanceDashboardTab,
   renderFinanceTransactionsTab,
@@ -32,7 +32,7 @@ import {
   renderFinanceBudgetTab,
   renderFinanceCategoriesTab,
   renderFinanceReportsTab
-} from './ui-finance.js?v=1.1.1';
+} from './ui-finance.js?v=1.1.2';
 import {
   renderCloudStatusPill,
   renderBackupTab,
@@ -40,8 +40,8 @@ import {
   renderCloudSecurityTab,
   renderModals,
   renderAuthScreenHTML
-} from './ui-shared.js?v=1.1.1';
-import { attachGlobalActions } from './actions.js?v=1.1.1';
+} from './ui-shared.js?v=1.1.2';
+import { attachGlobalActions } from './actions.js?v=1.1.2';
 
 attachGlobalActions();
 registerRenderCallback(renderApp, renderAuthScreenHTML);
@@ -602,6 +602,10 @@ export function renderApp() {
       ` : ''}
       ${bodyHTML}
     </main>
+
+    <footer class="w-full max-w-[1760px] mx-auto px-3 sm:px-6 xl:px-8 pt-2 pb-6 text-center text-[11px] font-bold text-slate-400 select-none">
+      © 2026 AgiControl • v${APP_VERSION}
+    </footer>
 
     <input id="hidden-json-file" type="file" accept=".json,.vault.json,application/json" onchange="AppActions.handleImportJSON(event)" class="hidden" />
     <input id="hidden-ofx-file" type="file" accept=".ofx,application/x-ofx" onchange="AppActions.handleFinOfxFileSelect(event)" class="hidden" />

@@ -1,13 +1,13 @@
 // ============================================================================
-// AgiControl v1.1.1 — Estado Central Compartilhado (UI, Sessão & Ponte de Render)
+// AgiControl v1.1.2 — Estado Central Compartilhado (UI, Sessão & Ponte de Render)
 // ============================================================================
 import {
   DEFAULT_PAGE_LIMIT,
   LOCAL_USER_CACHE_PREFIX,
   WELCOME_LOCAL_PREFIX,
   loadInitialThemePreference
-} from './config.js?v=1.1.1';
-import { getTodayISO } from './utils.js?v=1.1.1';
+} from './config.js?v=1.1.2';
+import { getTodayISO } from './utils.js?v=1.1.2';
 
 export function createInitialPortfolioState() {
   return {

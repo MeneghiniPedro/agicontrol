@@ -1,5 +1,5 @@
 // ============================================================================
-// AgiControl v1.1.1 — Motor Firebase Authentication & Cloud Firestore (OCC/Chunks)
+// AgiControl v1.1.2 — Motor Firebase Authentication & Cloud Firestore (OCC/Chunks)
 // ============================================================================
 import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
 import {
@@ -34,13 +34,13 @@ import {
   USERNAME_INTERNAL_DOMAIN,
   FIRESTORE_INLINE_MAX_CHARS,
   FIRESTORE_CHUNK_SIZE_CHARS
-} from './config.js?v=1.1.1';
+} from './config.js?v=1.1.2';
 import {
   normalizeUsernameSlug,
   isValidRealEmail,
   extractDisplayUsername,
   formatDateTimeBR
-} from './utils.js?v=1.1.1';
+} from './utils.js?v=1.1.2';
 import {
   UI,
   session,
@@ -53,13 +53,13 @@ import {
   saveUserLocalCache,
   saveWelcomeDismissedLocal,
   loadWelcomeDismissedLocal
-} from './state.js?v=1.1.1';
+} from './state.js?v=1.1.2';
 import {
   normalizeOrMigrateState,
   loadUserLocalCache,
   ensureValidSelections
-} from './engine-loans.js?v=1.1.1';
-import { ensureFinanceSeededOnAccess } from './engine-finance.js?v=1.1.1';
+} from './engine-loans.js?v=1.1.2';
+import { ensureFinanceSeededOnAccess } from './engine-finance.js?v=1.1.2';
 
 export function cleanupFirestoreSubscriptions() {
   if (typeof session.portfolioUnsubscribe === 'function') {

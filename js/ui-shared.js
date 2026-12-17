@@ -1,5 +1,5 @@
 // ============================================================================
-// AgiControl v1.1.1 — Telas Compartilhadas (Auth, Backup, Admin, Nuvem & Modais)
+// AgiControl v1.1.2 — Telas Compartilhadas (Auth, Backup, Admin, Nuvem & Modais)
 // ============================================================================
 import {
   APP_VERSION,
@@ -7,7 +7,7 @@ import {
   COLOR_THEMES,
   FIN_WIDGET_CATALOG,
   renderAgiControlLogoSVG
-} from './config.js?v=1.1.1';
+} from './config.js?v=1.1.2';
 import {
   escapeHTML,
   formatBRL,
@@ -18,16 +18,16 @@ import {
   getInitials,
   round2,
   calculateImplicitRate
-} from './utils.js?v=1.1.1';
+} from './utils.js?v=1.1.2';
 import {
   UI,
   session,
   isCurrentUserAdmin,
   isFinanceModule,
   isPayablesMode
-} from './state.js?v=1.1.1';
-import { computePortfolio } from './engine-loans.js?v=1.1.1';
-import { createDefaultFinanceState, normalizeFinanceState, computeFinanceOverview } from './engine-finance.js?v=1.1.1';
+} from './state.js?v=1.1.2';
+import { computePortfolio } from './engine-loans.js?v=1.1.2';
+import { createDefaultFinanceState, normalizeFinanceState, computeFinanceOverview } from './engine-finance.js?v=1.1.2';
 
 export function renderStatusBadge(status, extraDays = null) {
   if (status === 'paid') {
@@ -912,9 +912,8 @@ export function renderModals() {
 
           <!-- Rodapé do Menu Mobile -->
           <div class="p-5 border-t border-slate-100 dark:border-slate-800 space-y-2.5">
-            <div class="flex items-center justify-between text-[10px] font-bold text-slate-400">
-              <span>AgiControl v${APP_VERSION}</span>
-              <span>Dados Isolados &amp; LGPD</span>
+            <div class="text-center text-[11px] font-bold text-slate-400">
+              <span>© 2026 AgiControl • v${APP_VERSION}</span>
             </div>
             <button
               type="button"
@@ -1566,7 +1565,7 @@ export function renderModals() {
                 <button type="button" onclick="AppActions.logoutAccount()" class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-extrabold bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 cursor-pointer">
                   <i data-lucide="log-out" class="w-3.5 h-3.5"></i> Sair da Conta
                 </button>
-                <span class="text-[10px] font-bold text-slate-400">v${APP_VERSION}</span>
+                <span class="text-[10px] font-bold text-slate-400">© 2026 AgiControl • v${APP_VERSION}</span>
               </div>
               <button type="button" onclick="AppActions.closeAccountModal()" class="px-4 py-2 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 cursor-pointer">
                 Fechar
@@ -2864,7 +2863,7 @@ export function renderAuthScreenHTML() {
   const isReset = UI.authMode === 'reset';
 
   return `
-    <div class="min-h-screen flex flex-col justify-between p-4 sm:p-6 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 relative overflow-hidden">
+    <div class="min-h-[100dvh] flex flex-col justify-center gap-4 p-4 pb-6 sm:p-6 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 relative overflow-x-hidden">
       <!-- Barra superior -->
       <div class="max-w-md w-full mx-auto flex items-center justify-between pt-1">
         <div class="inline-flex items-center gap-2.5">
@@ -2882,7 +2881,7 @@ export function renderAuthScreenHTML() {
       </div>
 
       <!-- Cartão Central de Login / Cadastro / Recuperação -->
-      <div class="max-w-md w-full mx-auto my-6 bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 rounded-3xl p-6 sm:p-8 shadow-xl space-y-6">
+      <div class="max-w-md w-full mx-auto bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 rounded-3xl p-6 sm:p-8 shadow-xl space-y-6">
         <div class="flex flex-col items-center text-center gap-3">
           ${renderAgiControlLogoSVG('w-16 h-16')}
           <div class="space-y-1">
@@ -3087,7 +3086,7 @@ export function renderAuthScreenHTML() {
       </div>
 
       <div class="max-w-md w-full mx-auto text-center text-[11px] text-slate-400 pb-1">
-        AgiControl v${APP_VERSION} • Sincronização Isolada por Usuário, LGPD & Backups Locais Cifrados
+        © 2026 AgiControl • v${APP_VERSION}
       </div>
     </div>
   `;

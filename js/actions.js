@@ -1,5 +1,5 @@
 // ============================================================================
-// AgiControl v1.1.1 — Controlador de Ações da Interface (window.AppActions)
+// AgiControl v1.1.2 — Controlador de Ações da Interface (window.AppActions)
 // ============================================================================
 import {
   COLOR_THEMES,
@@ -7,7 +7,7 @@ import {
   THEME_LOCAL_KEY,
   DEFAULT_PAGE_LIMIT,
   USERNAME_INTERNAL_DOMAIN
-} from './config.js?v=1.1.1';
+} from './config.js?v=1.1.2';
 import {
   getTodayISO,
   generateId,
@@ -34,7 +34,7 @@ import {
   usernameToFirebaseEmail,
   decodeOFXArrayBuffer,
   isEncryptedVaultEnvelope
-} from './utils.js?v=1.1.1';
+} from './utils.js?v=1.1.2';
 import {
   UI,
   session,
@@ -50,7 +50,7 @@ import {
   saveUserLocalCache,
   saveWelcomeDismissedLocal,
   removeUserLocalCache
-} from './state.js?v=1.1.1';
+} from './state.js?v=1.1.2';
 import {
   normalizeOrMigrateState,
   encryptStateToEnvelope,
@@ -58,7 +58,7 @@ import {
   ensureValidSelections,
   computePortfolio,
   computeSimulator
-} from './engine-loans.js?v=1.1.1';
+} from './engine-loans.js?v=1.1.2';
 import {
   createDefaultFinanceState,
   normalizeFinanceState,
@@ -67,7 +67,7 @@ import {
   getTxSubTypeLabel,
   parseOFXFileContent,
   computeFinanceOverview
-} from './engine-finance.js?v=1.1.1';
+} from './engine-finance.js?v=1.1.2';
 import {
   buildClientReportData,
   generateWhatsAppReportText,
@@ -76,7 +76,7 @@ import {
   buildFinanceReportPayload,
   generateVectorFinanceReportPDF,
   renderFinanceReportPrintFallbackHTML
-} from './pdf-reports.js?v=1.1.1';
+} from './pdf-reports.js?v=1.1.2';
 import {
   cleanupFirestoreSubscriptions,
   mapFirebaseAuthError,
@@ -106,7 +106,7 @@ import {
   updateDoc,
   deleteDoc,
   deleteField
-} from './firebase-sync.js?v=1.1.1';
+} from './firebase-sync.js?v=1.1.2';
 
 export const AppActions = {
   setTab(tab) {
