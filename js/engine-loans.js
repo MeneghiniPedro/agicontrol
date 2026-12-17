@@ -1,7 +1,7 @@
 // ============================================================================
-// AgiControl v1.1.0 — Motor de Empréstimos (Clientes & Bancos), Price & Cofre
+// AgiControl v1.1.1 — Motor de Empréstimos (Clientes & Bancos), Price & Cofre
 // ============================================================================
-import { LOCAL_USER_CACHE_PREFIX, PBKDF2_ITERATIONS } from './config.js';
+import { LOCAL_USER_CACHE_PREFIX, PBKDF2_ITERATIONS } from './config.js?v=1.1.1';
 import {
   sanitizeSafeId,
   round2,
@@ -13,9 +13,9 @@ import {
   base64ToBytes,
   deriveAesGcmKey,
   isEncryptedVaultEnvelope
-} from './utils.js';
-import { UI, session } from './state.js';
-import { normalizeFinanceState } from './engine-finance.js';
+} from './utils.js?v=1.1.1';
+import { UI, session } from './state.js?v=1.1.1';
+import { normalizeFinanceState } from './engine-finance.js?v=1.1.1';
 
 export function normalizeContractRecord(l, defaultColor = 'teal') {
   const instArr = Array.isArray(l.installments) ? l.installments : [];

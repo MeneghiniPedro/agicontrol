@@ -1,7 +1,7 @@
 // ============================================================================
-// AgiControl v1.1.0 — Motor do Controle Financeiro, Saldos Datados, Pares & OFX
+// AgiControl v1.1.1 — Motor do Controle Financeiro, Saldos Datados, Pares & OFX
 // ============================================================================
-import { COLOR_THEMES, FIN_WIDGET_CATALOG } from './config.js';
+import { COLOR_THEMES, FIN_WIDGET_CATALOG } from './config.js?v=1.1.1';
 import {
   getTodayISO,
   sanitizeSafeId,
@@ -14,8 +14,8 @@ import {
   generateId,
   formatBRL,
   addMonthsToYM
-} from './utils.js';
-import { UI, session } from './state.js';
+} from './utils.js?v=1.1.1';
+import { UI, session } from './state.js?v=1.1.1';
 
 export function createDefaultFinanceState(todayISO = getTodayISO()) {
   const ym = String(todayISO || getTodayISO()).slice(0, 7);

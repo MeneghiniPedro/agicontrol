@@ -1,7 +1,7 @@
 // ============================================================================
-// AgiControl v1.1.0 — Interface do Módulo Empréstimos (Clientes & Meus Bancos)
+// AgiControl v1.1.1 — Interface do Módulo Empréstimos (Clientes & Meus Bancos)
 // ============================================================================
-import { COLOR_THEMES, DEFAULT_PAGE_LIMIT } from './config.js';
+import { COLOR_THEMES, DEFAULT_PAGE_LIMIT } from './config.js?v=1.1.1';
 import {
   escapeHTML,
   formatBRL,
@@ -11,15 +11,15 @@ import {
   formatYMCompact,
   formatDateTimeBR,
   getInitials
-} from './utils.js';
-import { UI, session, getActiveContextEntityId } from './state.js';
-import { computeSimulator } from './engine-loans.js';
+} from './utils.js?v=1.1.1';
+import { UI, session, getActiveContextEntityId } from './state.js?v=1.1.1';
+import { computeSimulator } from './engine-loans.js?v=1.1.1';
 import {
   buildClientReportData,
   renderStatementDocumentHTML,
   generateWhatsAppReportText
-} from './pdf-reports.js';
-import { renderStatusBadge } from './ui-shared.js';
+} from './pdf-reports.js?v=1.1.1';
+import { renderStatusBadge } from './ui-shared.js?v=1.1.1';
 
 export function renderDashboardTab(portfolio) {
   const isPay = portfolio.isPay;

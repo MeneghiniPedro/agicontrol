@@ -1,8 +1,8 @@
 // ============================================================================
-// AgiControl v1.1.0 — Orquestrador Principal (renderApp, Eventos & Bootstrap)
+// AgiControl v1.1.1 — Orquestrador Principal (renderApp, Eventos & Bootstrap)
 // ============================================================================
-import { renderAgiControlLogoSVG } from './config.js';
-import { escapeHTML, formatYMShort } from './utils.js';
+import { renderAgiControlLogoSVG } from './config.js?v=1.1.1';
+import { escapeHTML, formatYMShort } from './utils.js?v=1.1.1';
 import {
   UI,
   session,
@@ -14,17 +14,17 @@ import {
   getActiveContextEntityId,
   updateMobileHeaderOnScroll,
   updateNavTabsScrollArrows
-} from './state.js';
-import { computePortfolio } from './engine-loans.js';
-import { computeFinanceOverview } from './engine-finance.js';
-import { initFirebaseEngine } from './firebase-sync.js';
+} from './state.js?v=1.1.1';
+import { computePortfolio } from './engine-loans.js?v=1.1.1';
+import { computeFinanceOverview } from './engine-finance.js?v=1.1.1';
+import { initFirebaseEngine } from './firebase-sync.js?v=1.1.1';
 import {
   renderDashboardTab,
   renderClientsTab,
   renderScheduleTab,
   renderReportsTab,
   renderSimulatorTab
-} from './ui-loans.js';
+} from './ui-loans.js?v=1.1.1';
 import {
   renderFinanceDashboardTab,
   renderFinanceTransactionsTab,
@@ -32,7 +32,7 @@ import {
   renderFinanceBudgetTab,
   renderFinanceCategoriesTab,
   renderFinanceReportsTab
-} from './ui-finance.js';
+} from './ui-finance.js?v=1.1.1';
 import {
   renderCloudStatusPill,
   renderBackupTab,
@@ -40,8 +40,8 @@ import {
   renderCloudSecurityTab,
   renderModals,
   renderAuthScreenHTML
-} from './ui-shared.js';
-import { attachGlobalActions } from './actions.js';
+} from './ui-shared.js?v=1.1.1';
+import { attachGlobalActions } from './actions.js?v=1.1.1';
 
 attachGlobalActions();
 registerRenderCallback(renderApp, renderAuthScreenHTML);

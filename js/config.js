@@ -1,5 +1,5 @@
 // ============================================================================
-// AgiControl v1.1.0 — Configuração Firebase, Constantes, Temas & Catálogo
+// AgiControl v1.1.1 — Configuração Firebase, Constantes, Temas & Catálogo
 // ============================================================================
 
 export const FIREBASE_CONFIG = {
@@ -12,7 +12,7 @@ export const FIREBASE_CONFIG = {
   measurementId: "G-PDT055NX13"
 };
 
-export const APP_VERSION = '1.1.0';
+export const APP_VERSION = '1.1.1';
 export const USERNAME_INTERNAL_DOMAIN = '@usuarios.gestaoemprestimos.app';
 export const LOCAL_USER_CACHE_PREFIX = 'gestao_emp_fb_cache_v10_';
 export const WELCOME_LOCAL_PREFIX = 'agicontrol_welcome_dismissed_v19_';

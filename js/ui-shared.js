@@ -1,5 +1,5 @@
 // ============================================================================
-// AgiControl v1.1.0 — Telas Compartilhadas (Auth, Backup, Admin, Nuvem & Modais)
+// AgiControl v1.1.1 — Telas Compartilhadas (Auth, Backup, Admin, Nuvem & Modais)
 // ============================================================================
 import {
   APP_VERSION,
@@ -7,7 +7,7 @@ import {
   COLOR_THEMES,
   FIN_WIDGET_CATALOG,
   renderAgiControlLogoSVG
-} from './config.js';
+} from './config.js?v=1.1.1';
 import {
   escapeHTML,
   formatBRL,
@@ -18,16 +18,16 @@ import {
   getInitials,
   round2,
   calculateImplicitRate
-} from './utils.js';
+} from './utils.js?v=1.1.1';
 import {
   UI,
   session,
   isCurrentUserAdmin,
   isFinanceModule,
   isPayablesMode
-} from './state.js';
-import { computePortfolio } from './engine-loans.js';
-import { createDefaultFinanceState, normalizeFinanceState, computeFinanceOverview } from './engine-finance.js';
+} from './state.js?v=1.1.1';
+import { computePortfolio } from './engine-loans.js?v=1.1.1';
+import { createDefaultFinanceState, normalizeFinanceState, computeFinanceOverview } from './engine-finance.js?v=1.1.1';
 
 export function renderStatusBadge(status, extraDays = null) {
   if (status === 'paid') {

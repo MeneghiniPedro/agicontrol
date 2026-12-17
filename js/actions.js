@@ -1,5 +1,5 @@
 // ============================================================================
-// AgiControl v1.1.0 — Controlador de Ações da Interface (window.AppActions)
+// AgiControl v1.1.1 — Controlador de Ações da Interface (window.AppActions)
 // ============================================================================
 import {
   COLOR_THEMES,
@@ -7,7 +7,7 @@ import {
   THEME_LOCAL_KEY,
   DEFAULT_PAGE_LIMIT,
   USERNAME_INTERNAL_DOMAIN
-} from './config.js';
+} from './config.js?v=1.1.1';
 import {
   getTodayISO,
   generateId,
@@ -34,7 +34,7 @@ import {
   usernameToFirebaseEmail,
   decodeOFXArrayBuffer,
   isEncryptedVaultEnvelope
-} from './utils.js';
+} from './utils.js?v=1.1.1';
 import {
   UI,
   session,
@@ -50,7 +50,7 @@ import {
   saveUserLocalCache,
   saveWelcomeDismissedLocal,
   removeUserLocalCache
-} from './state.js';
+} from './state.js?v=1.1.1';
 import {
   normalizeOrMigrateState,
   encryptStateToEnvelope,
@@ -58,7 +58,7 @@ import {
   ensureValidSelections,
   computePortfolio,
   computeSimulator
-} from './engine-loans.js';
+} from './engine-loans.js?v=1.1.1';
 import {
   createDefaultFinanceState,
   normalizeFinanceState,
@@ -67,7 +67,7 @@ import {
   getTxSubTypeLabel,
   parseOFXFileContent,
   computeFinanceOverview
-} from './engine-finance.js';
+} from './engine-finance.js?v=1.1.1';
 import {
   buildClientReportData,
   generateWhatsAppReportText,
@@ -76,7 +76,7 @@ import {
   buildFinanceReportPayload,
   generateVectorFinanceReportPDF,
   renderFinanceReportPrintFallbackHTML
-} from './pdf-reports.js';
+} from './pdf-reports.js?v=1.1.1';
 import {
   cleanupFirestoreSubscriptions,
   mapFirebaseAuthError,
@@ -106,7 +106,7 @@ import {
   updateDoc,
   deleteDoc,
   deleteField
-} from './firebase-sync.js';
+} from './firebase-sync.js?v=1.1.1';
 
 export const AppActions = {
   setTab(tab) {
@@ -377,18 +377,18 @@ export const AppActions = {
       UI.selectedCreditorId = entityId;
       UI.reportCreditorId = entityId;
       await persistState(
-        { ...appState, creditors: nextCreditors },
+        { ...session.appState, creditors: nextCreditors },
         isCreate ? `Novo banco/credor "${name}" cadastrado` : `Banco "${name}" atualizado`,
         isCreate ? `Banco "${name}" adicionado em Meus Bancos!` : `Dados de "${name}" atualizados!`
       );
     } else {
       const nextPeople = isCreate
-        ? [...appState.people, entityObj]
+        ? [...session.appState.people, entityObj]
         : session.appState.people.map((p) => (p.id === entityId ? entityObj : p));
       UI.clientsSelectedPersonId = entityId;
       UI.reportPersonId = entityId;
       await persistState(
-        { ...appState, people: nextPeople },
+        { ...session.appState, people: nextPeople },
         isCreate ? `Novo cliente "${name}" cadastrado` : `Cadastro de "${name}" atualizado`,
         isCreate ? `Cliente "${name}" adicionado à carteira!` : `Dados de "${name}" atualizados!`
       );
@@ -416,7 +416,7 @@ export const AppActions = {
           const nextCreds = (session.appState.creditors || []).filter((c) => c.id !== entityId);
           const nextPayables = (session.appState.payables || []).filter((l) => l.personId !== entityId);
           await persistState(
-            { ...appState, creditors: nextCreds, payables: nextPayables },
+            { ...session.appState, creditors: nextCreds, payables: nextPayables },
             `Banco "${entity.name}" removido`,
             `Banco "${entity.name}" removido.`
           );
@@ -424,7 +424,7 @@ export const AppActions = {
           const nextPeople = session.appState.people.filter((p) => p.id !== entityId);
           const nextLoans = session.appState.loans.filter((l) => l.personId !== entityId);
           await persistState(
-            { ...appState, people: nextPeople, loans: nextLoans },
+            { ...session.appState, people: nextPeople, loans: nextLoans },
             `Cliente "${entity.name}" removido da carteira`,
             `Cliente "${entity.name}" removido.`
           );
@@ -932,14 +932,14 @@ export const AppActions = {
     if (isPay) {
       UI.selectedCreditorId = entityId;
       await persistState(
-        { ...appState, creditors: curEntities, payables: nextContracts },
+        { ...session.appState, creditors: curEntities, payables: nextContracts },
         isCreate ? `Empréstimo bancário "${name}" (${entityName}) cadastrado` : `Contrato "${name}" (${entityName}) atualizado`,
         isCreate ? `Dívida "${name}" cadastrada em ${entityName}!` : `Contrato "${name}" atualizado!`
       );
     } else {
       UI.clientsSelectedPersonId = entityId;
       await persistState(
-        { ...appState, people: curEntities, loans: nextContracts },
+        { ...session.appState, people: curEntities, loans: nextContracts },
         isCreate ? `Empréstimo "${name}" criado para ${entityName}` : `Contrato "${name}" (${entityName}) atualizado`,
         isCreate ? `Empréstimo "${name}" cadastrado para ${entityName}!` : `Contrato "${name}" atualizado!`
       );
@@ -963,14 +963,14 @@ export const AppActions = {
         if (isPay) {
           const nextPayables = (session.appState.payables || []).filter((l) => l.id !== loanId);
           await persistState(
-            { ...appState, payables: nextPayables },
+            { ...session.appState, payables: nextPayables },
             `Contrato bancário "${loan.name}" (${entityName}) removido`,
             `Contrato "${loan.name}" excluído.`
           );
         } else {
           const nextLoans = session.appState.loans.filter((l) => l.id !== loanId);
           await persistState(
-            { ...appState, loans: nextLoans },
+            { ...session.appState, loans: nextLoans },
             `Contrato "${loan.name}" (${entityName}) removido`,
             `Contrato "${loan.name}" excluído.`
           );
@@ -1177,14 +1177,14 @@ export const AppActions = {
     if (isPay) {
       const nextPayables = updateList(session.appState.payables || []);
       await persistState(
-        { ...appState, payables: nextPayables },
+        { ...session.appState, payables: nextPayables },
         `Pagamento bancário registrado (${summaryTotal} em ${formatDateBR(recDate)})`,
         `Pagamento de ${summaryTotal} registrado com sucesso!`
       );
     } else {
       const nextLoans = updateList(session.appState.loans || []);
       await persistState(
-        { ...appState, loans: nextLoans },
+        { ...session.appState, loans: nextLoans },
         `Baixa confirmada (${summaryTotal} em ${formatDateBR(recDate)})`,
         `Recebimento de ${summaryTotal} salvo na nuvem!`
       );
@@ -1210,13 +1210,13 @@ export const AppActions = {
     UI.paymentModal = null;
     if (isPay) {
       await persistState(
-        { ...appState, payables: revertList(session.appState.payables || []) },
+        { ...session.appState, payables: revertList(session.appState.payables || []) },
         `Estorno de pagamento bancário realizado`,
         `Pagamento estornado e valor original restaurado!`
       );
     } else {
       await persistState(
-        { ...appState, loans: revertList(session.appState.loans || []) },
+        { ...session.appState, loans: revertList(session.appState.loans || []) },
         `Estorno de baixa realizado`,
         `Baixa estornada e atualizada na nuvem!`
       );
@@ -1281,13 +1281,13 @@ export const AppActions = {
     UI.editInstModal = null;
     if (isPay) {
       await persistState(
-        { ...appState, payables: patchList(session.appState.payables || []) },
+        { ...session.appState, payables: patchList(session.appState.payables || []) },
         `Parcela ${label || ''} ajustada`,
         `Parcela atualizada e salva na nuvem!`
       );
     } else {
       await persistState(
-        { ...appState, loans: patchList(session.appState.loans || []) },
+        { ...session.appState, loans: patchList(session.appState.loans || []) },
         `Parcela ${label || ''} ajustada`,
         `Parcela atualizada e salva na nuvem!`
       );
@@ -2432,7 +2432,7 @@ body { font-family: 'Inter', system-ui, sans-serif; background: #f8fafc; color: 
       const seededNow = ensureFinanceSeededOnAccess(session.appState);
       if (seededNow && UI.vaultUnlocked && session.firestoreUser && session.firestorePortfolioRef) {
         await persistState(
-          { ...appState },
+          { ...session.appState },
           'Controle Financeiro inicializado com conta e categorias padrão',
           'Controle Financeiro ativado com categorias e conta inicial!'
         );
@@ -2452,7 +2452,7 @@ body { font-family: 'Inter', system-ui, sans-serif; background: #f8fafc; color: 
   async persistFinanceState(nextFinObj, actionDescription, toastMsg = 'Alteração salva no Controle Financeiro!') {
     const normalized = normalizeFinanceState(nextFinObj, UI.todayISO || getTodayISO());
     await persistState(
-      { ...appState, finance: normalized },
+      { ...session.appState, finance: normalized },
       actionDescription,
       toastMsg
     );
