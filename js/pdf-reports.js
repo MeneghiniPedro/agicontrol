@@ -1,7 +1,7 @@
 // ============================================================================
-// AgiControl v1.1.2 — Relatórios Gerenciais, Extratos WhatsApp/HTML & PDF A4
+// AgiControl v1.1.3 — Relatórios Gerenciais, Extratos WhatsApp/HTML & PDF A4
 // ============================================================================
-import { APP_VERSION } from './config.js?v=1.1.2';
+import { APP_VERSION } from './config.js?v=1.1.3';
 import {
   round2,
   formatYMShort,
@@ -10,10 +10,10 @@ import {
   formatPct,
   escapeHTML,
   pdfSafeText
-} from './utils.js?v=1.1.2';
-import { UI, isPayablesMode } from './state.js?v=1.1.2';
-import { computePortfolio } from './engine-loans.js?v=1.1.2';
-import { computeAccountBalanceAtDate, computeFinanceOverview } from './engine-finance.js?v=1.1.2';
+} from './utils.js?v=1.1.3';
+import { UI, isPayablesMode } from './state.js?v=1.1.3';
+import { computePortfolio } from './engine-loans.js?v=1.1.3';
+import { computeAccountBalanceAtDate, computeFinanceOverview } from './engine-finance.js?v=1.1.3';
 
 export function buildFinanceReportPayload() {
   const ov = computeFinanceOverview(UI.finReportMonth || UI.finSelectedMonth);

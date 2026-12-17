@@ -1,5 +1,5 @@
 // ============================================================================
-// AgiControl v1.1.2 — Telas Compartilhadas (Auth, Backup, Admin, Nuvem & Modais)
+// AgiControl v1.1.3 — Telas Compartilhadas (Auth, Backup, Admin, Nuvem & Modais)
 // ============================================================================
 import {
   APP_VERSION,
@@ -7,7 +7,7 @@ import {
   COLOR_THEMES,
   FIN_WIDGET_CATALOG,
   renderAgiControlLogoSVG
-} from './config.js?v=1.1.2';
+} from './config.js?v=1.1.3';
 import {
   escapeHTML,
   formatBRL,
@@ -18,16 +18,16 @@ import {
   getInitials,
   round2,
   calculateImplicitRate
-} from './utils.js?v=1.1.2';
+} from './utils.js?v=1.1.3';
 import {
   UI,
   session,
   isCurrentUserAdmin,
   isFinanceModule,
   isPayablesMode
-} from './state.js?v=1.1.2';
-import { computePortfolio } from './engine-loans.js?v=1.1.2';
-import { createDefaultFinanceState, normalizeFinanceState, computeFinanceOverview } from './engine-finance.js?v=1.1.2';
+} from './state.js?v=1.1.3';
+import { computePortfolio } from './engine-loans.js?v=1.1.3';
+import { createDefaultFinanceState, normalizeFinanceState, computeFinanceOverview } from './engine-finance.js?v=1.1.3';
 
 export function renderStatusBadge(status, extraDays = null) {
   if (status === 'paid') {
@@ -2840,7 +2840,7 @@ export function renderModals() {
 export function renderAuthScreenHTML() {
   if (UI.authInitializing) {
     return `
-      <div class="min-h-screen flex items-center justify-center p-6 bg-slate-50 dark:bg-slate-950">
+      <div class="min-h-[100dvh] flex items-center justify-center p-6 bg-slate-50 dark:bg-slate-950">
         <div class="flex flex-col items-center gap-4 text-center max-w-xs">
           ${renderAgiControlLogoSVG('w-14 h-14 animate-pulse')}
           <div>
@@ -2863,27 +2863,21 @@ export function renderAuthScreenHTML() {
   const isReset = UI.authMode === 'reset';
 
   return `
-    <div class="min-h-[100dvh] flex flex-col justify-center gap-4 p-4 pb-6 sm:p-6 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 relative overflow-x-hidden">
-      <!-- Barra superior -->
-      <div class="max-w-md w-full mx-auto flex items-center justify-between pt-1">
-        <div class="inline-flex items-center gap-2.5">
-          ${renderAgiControlLogoSVG('w-8 h-8')}
-          <span class="text-sm font-extrabold text-slate-800 dark:text-slate-100 tracking-tight">AgiControl</span>
-        </div>
+    <div class="min-h-[100dvh] flex flex-col justify-center gap-2.5 sm:gap-4 px-4 py-3 sm:p-6 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 relative overflow-x-hidden">
+      <!-- Cartão Central Unificado de Login / Cadastro / Recuperação -->
+      <div class="relative max-w-md w-full mx-auto bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 rounded-3xl p-5 sm:p-8 shadow-xl ${isRegister ? 'space-y-5 sm:space-y-6' : 'space-y-4 sm:space-y-6'}">
         <button
           type="button"
           onclick="AppActions.toggleDarkMode()"
           title="Alternar tema Claro/Escuro"
-          class="h-8 w-8 inline-flex items-center justify-center rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 cursor-pointer shadow-2xs"
+          aria-label="Alternar tema Claro/Escuro"
+          class="absolute top-4 right-4 sm:top-5 sm:right-5 h-8 w-8 inline-flex items-center justify-center rounded-xl bg-slate-100/90 hover:bg-slate-200/90 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200/80 dark:border-slate-700 text-slate-600 dark:text-slate-300 cursor-pointer transition-colors"
         >
           <i data-lucide="${UI.darkMode ? 'sun' : 'moon'}" class="w-4 h-4"></i>
         </button>
-      </div>
 
-      <!-- Cartão Central de Login / Cadastro / Recuperação -->
-      <div class="max-w-md w-full mx-auto bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 rounded-3xl p-6 sm:p-8 shadow-xl space-y-6">
-        <div class="flex flex-col items-center text-center gap-3">
-          ${renderAgiControlLogoSVG('w-16 h-16')}
+        <div class="flex flex-col items-center text-center gap-2.5 sm:gap-3">
+          ${renderAgiControlLogoSVG('w-14 h-14 sm:w-16 sm:h-16')}
           <div class="space-y-1">
             <h1 class="text-xl sm:text-2xl font-extrabold text-slate-900 dark:text-white tracking-tight">
               ${isReset ? 'Recuperar Minha Senha' : isRegister ? 'Criar Conta no AgiControl' : 'Bem-vindo ao AgiControl'}
@@ -2982,7 +2976,7 @@ export function renderAuthScreenHTML() {
             </button>
           </form>
         ` : `
-          <form onsubmit="AppActions.submitAuthForm(event)" class="space-y-4">
+          <form onsubmit="AppActions.submitAuthForm(event)" class="${isRegister ? 'space-y-4' : 'space-y-3.5 sm:space-y-4'}">
             <div>
               <label for="auth-username-input" class="block text-xs font-extrabold text-slate-700 dark:text-slate-300 mb-1.5">
                 ${isRegister ? 'Nome de Usuário (sem espaços ou acentos)' : 'Nome de Usuário ou E-mail'}
@@ -3085,7 +3079,7 @@ export function renderAuthScreenHTML() {
         `}
       </div>
 
-      <div class="max-w-md w-full mx-auto text-center text-[11px] text-slate-400 pb-1">
+      <div class="max-w-md w-full mx-auto text-center text-[11px] font-bold text-slate-400 leading-none">
         © 2026 AgiControl • v${APP_VERSION}
       </div>
     </div>

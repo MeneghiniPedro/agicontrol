@@ -1,8 +1,8 @@
 // ============================================================================
-// AgiControl v1.1.2 — Orquestrador Principal (renderApp, Eventos & Bootstrap)
+// AgiControl v1.1.3 — Orquestrador Principal (renderApp, Eventos & Bootstrap)
 // ============================================================================
-import { APP_VERSION, renderAgiControlLogoSVG } from './config.js?v=1.1.2';
-import { escapeHTML, formatYMShort } from './utils.js?v=1.1.2';
+import { APP_VERSION, renderAgiControlLogoSVG } from './config.js?v=1.1.3';
+import { escapeHTML, formatYMShort } from './utils.js?v=1.1.3';
 import {
   UI,
   session,
@@ -14,17 +14,17 @@ import {
   getActiveContextEntityId,
   updateMobileHeaderOnScroll,
   updateNavTabsScrollArrows
-} from './state.js?v=1.1.2';
-import { computePortfolio } from './engine-loans.js?v=1.1.2';
-import { computeFinanceOverview } from './engine-finance.js?v=1.1.2';
-import { initFirebaseEngine } from './firebase-sync.js?v=1.1.2';
+} from './state.js?v=1.1.3';
+import { computePortfolio } from './engine-loans.js?v=1.1.3';
+import { computeFinanceOverview } from './engine-finance.js?v=1.1.3';
+import { initFirebaseEngine } from './firebase-sync.js?v=1.1.3';
 import {
   renderDashboardTab,
   renderClientsTab,
   renderScheduleTab,
   renderReportsTab,
   renderSimulatorTab
-} from './ui-loans.js?v=1.1.2';
+} from './ui-loans.js?v=1.1.3';
 import {
   renderFinanceDashboardTab,
   renderFinanceTransactionsTab,
@@ -32,7 +32,7 @@ import {
   renderFinanceBudgetTab,
   renderFinanceCategoriesTab,
   renderFinanceReportsTab
-} from './ui-finance.js?v=1.1.2';
+} from './ui-finance.js?v=1.1.3';
 import {
   renderCloudStatusPill,
   renderBackupTab,
@@ -40,8 +40,8 @@ import {
   renderCloudSecurityTab,
   renderModals,
   renderAuthScreenHTML
-} from './ui-shared.js?v=1.1.2';
-import { attachGlobalActions } from './actions.js?v=1.1.2';
+} from './ui-shared.js?v=1.1.3';
+import { attachGlobalActions } from './actions.js?v=1.1.3';
 
 attachGlobalActions();
 registerRenderCallback(renderApp, renderAuthScreenHTML);

@@ -1,7 +1,7 @@
 // ============================================================================
-// AgiControl v1.1.2 — Interface do Módulo Controle Financeiro & Gráficos SVG
+// AgiControl v1.1.3 — Interface do Módulo Controle Financeiro & Gráficos SVG
 // ============================================================================
-import { COLOR_THEMES, DEFAULT_PAGE_LIMIT } from './config.js?v=1.1.2';
+import { COLOR_THEMES, DEFAULT_PAGE_LIMIT } from './config.js?v=1.1.3';
 import {
   round2,
   escapeHTML,
@@ -12,15 +12,15 @@ import {
   formatYMCompact,
   addMonthsToYM,
   getInitials
-} from './utils.js?v=1.1.2';
-import { UI } from './state.js?v=1.1.2';
+} from './utils.js?v=1.1.3';
+import { UI } from './state.js?v=1.1.3';
 import {
   computeFinanceOverview,
   evaluateTransferPairCandidate,
   getAccountTypeLabel,
   getTxSubTypeLabel
-} from './engine-finance.js?v=1.1.2';
-import { buildFinanceReportPayload } from './pdf-reports.js?v=1.1.2';
+} from './engine-finance.js?v=1.1.3';
+import { buildFinanceReportPayload } from './pdf-reports.js?v=1.1.3';
 
 export function renderFinancePieChartSVG(slices, kind = 'income') {
   const palette = kind === 'income'
