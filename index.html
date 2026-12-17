@@ -517,10 +517,10 @@
       const transactions = Array.isArray(rawFin.transactions)
         ? rawFin.transactions.map((t, idx) => {
             const kind = ['income', 'expense', 'transfer'].includes(t.kind) ? t.kind : 'expense';
-            const dt =
-              t.date && /^\d{4}-\d{2}-\d{2}$/.test(String(t.date).slice(0, 10))
-                ? String(t.date).slice(0, 10)
-                : fallbackTodayISO;
+            const rawDtCandidate = String(t.date || '').slice(0, 10);
+            const dt = isValidCalendarISO(rawDtCandidate)
+              ? rawDtCandidate
+              : (isValidCalendarISO(fallbackTodayISO) ? fallbackTodayISO : getTodayISO());
             const subType = ['regular', 'refund', 'adjustment'].includes(t.subType) ? t.subType : 'regular';
             return {
               id: sanitizeSafeId(t.id || `tx_${idx + 1}`, 'tx_'),
@@ -528,7 +528,7 @@
               subType,
               date: dt,
               ym: dt.slice(0, 7),
-              amount: Math.max(0, round2(Number(t.amount) || 0)),
+              amount: sanitizeMoney(t.amount, { min: 0, max: 999999999.99 }).value,
               description:
                 repairMojibakeUTF8(t.description) ||
                 (kind === 'transfer'
@@ -1109,7 +1109,104 @@
     }
 
     function round2(num) {
-      return Math.round((Number(num) || 0) * 100) / 100;
+      const n = Number(num);
+      if (!Number.isFinite(n)) return 0;
+      return Math.round(n * 100) / 100;
+    }
+
+    function sanitizeMoney(val, opts = {}) {
+      const minVal = typeof opts.min === 'number' && Number.isFinite(opts.min) ? opts.min : 0;
+      const maxVal = typeof opts.max === 'number' && Number.isFinite(opts.max) ? opts.max : 999999999.99;
+      if (typeof val === 'boolean' || val === null || val === undefined || val === '') {
+        return { ok: false, value: 0, reason: 'EMPTY' };
+      }
+      let num;
+      if (typeof val === 'number') {
+        num = val;
+      } else {
+        const raw = String(val).trim().replace(/\s+/g, '');
+        if (/^-?\d{1,3}(\.\d{3})*(,\d+)?$/.test(raw)) {
+          num = Number(raw.replace(/\./g, '').replace(',', '.'));
+        } else if (/^-?\d{1,3}(,\d{3})*(\.\d+)?$/.test(raw)) {
+          num = Number(raw.replace(/,/g, ''));
+        } else {
+          num = Number(raw.replace(',', '.'));
+        }
+      }
+      if (!Number.isFinite(num)) {
+        return { ok: false, value: 0, reason: 'NON_FINITE' };
+      }
+      const rounded = round2(num);
+      if (rounded < minVal) {
+        return { ok: false, value: rounded, reason: 'BELOW_MIN' };
+      }
+      if (rounded > maxVal) {
+        return { ok: false, value: rounded, reason: 'ABOVE_MAX' };
+      }
+      return { ok: true, value: rounded, reason: '' };
+    }
+
+    function isValidCalendarISO(isoStr) {
+      const s = String(isoStr || '').trim();
+      const m = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+      if (!m) return false;
+      const y = Number(m[1]);
+      const mo = Number(m[2]);
+      const d = Number(m[3]);
+      if (y < 1900 || y > 2199 || mo < 1 || mo > 12 || d < 1 || d > 31) return false;
+      const check = new Date(Date.UTC(y, mo - 1, d));
+      return (
+        check.getUTCFullYear() === y &&
+        check.getUTCMonth() === mo - 1 &&
+        check.getUTCDate() === d
+      );
+    }
+
+    function parseOFXAmountSafe(rawAmtStr) {
+      const s = String(rawAmtStr || '').trim().replace(/\s+/g, '');
+      if (!s) return NaN;
+      let normalized = s;
+      const hasDot = s.includes('.');
+      const hasComma = s.includes(',');
+      if (hasDot && hasComma) {
+        if (s.lastIndexOf(',') > s.lastIndexOf('.')) {
+          normalized = s.replace(/\./g, '').replace(',', '.');
+        } else {
+          normalized = s.replace(/,/g, '');
+        }
+      } else if (hasComma) {
+        // Se houver múltiplas vírgulas, trata as anteriores como milhar e a última como decimal
+        const parts = s.split(',');
+        if (parts.length > 2) {
+          const dec = parts.pop();
+          normalized = parts.join('') + '.' + dec;
+        } else {
+          normalized = s.replace(',', '.');
+        }
+      } else if (hasDot) {
+        const parts = s.split('.');
+        // Ex.: "1.234.56" -> milhar + decimal; "1.234.567" -> milhar inteiro
+        if (parts.length > 2) {
+          const last = parts.pop();
+          const prevJoined = parts.join('');
+          if (last.length === 3 && /^\d+$/.test(prevJoined)) {
+            normalized = prevJoined + last;
+          } else {
+            normalized = prevJoined + '.' + last;
+          }
+        }
+      }
+      const parsed = Number(normalized);
+      return Number.isFinite(parsed) ? parsed : NaN;
+    }
+
+    function escapeCSVCell(val) {
+      let str = String(val ?? '');
+      // Previne CSV Formula Injection (=, +, -, @, TAB, CR)
+      if (/^[=+\-@\t\r]/.test(str)) {
+        str = "'" + str;
+      }
+      return `"${str.replace(/"/g, '""')}"`;
     }
 
     function copyTextToClipboard(text, successMsg = 'Copiado para a área de transferência!') {
@@ -2303,9 +2400,9 @@
         const nominalAvgPmt = count > 0 ? nominalContractedTotal / count : (Number(loan.installmentValue) || 0);
         const avgPmt = count > 0 ? contractedTotal / count : (Number(loan.installmentValue) || 0);
         const computedRate = calculateImplicitRate(principal, nominalAvgPmt, count || 1);
-        const implicitRate = (loan.interestRate !== undefined && loan.interestRate !== null && !isNaN(Number(loan.interestRate)) && principal > 0)
-          ? computedRate
-          : (Number(loan.interestRate) || computedRate);
+        const savedRate = Number(loan.interestRate);
+        const hasSavedRate = loan.interestRate !== undefined && loan.interestRate !== null && String(loan.interestRate).trim() !== '' && Number.isFinite(savedRate) && savedRate >= 0;
+        const implicitRate = hasSavedRate ? savedRate : computedRate;
         const monthlyRateDec = implicitRate / 100;
 
         let runningPrincipal = principal;
@@ -2334,15 +2431,21 @@
               schedAmort = principal / count;
               schedInterest = Math.max(0, schedAmt - schedAmort);
             }
-            if (idx === count - 1 || schedAmort > runningPrincipal) {
+            const isLastInst = idx === count - 1;
+            if (isLastInst || schedAmort > runningPrincipal) {
               schedAmort = runningPrincipal;
             }
             runningPrincipal = Math.max(0, runningPrincipal - schedAmort);
+            if (isLastInst && monthlyRateDec > 0 && schedAmt > schedAmort) {
+              schedInterest = Math.max(0, schedAmt - schedAmort);
+            }
           }
 
           // Quando há desconto de antecipação no pagamento, a amortização do principal é preservada e o desconto reduz os juros!
           const amortizationPart = round2(amt < schedAmort ? amt : schedAmort);
-          const interestPart = round2(Math.max(0, amt - amortizationPart));
+          const interestPart = idx === count - 1
+            ? round2(Math.max(0, amt - amortizationPart))
+            : round2(Math.max(0, amt - amortizationPart));
           const discountSaved = inst.paid && schedAmt > amt + 0.005 ? round2(schedAmt - amt) : 0;
 
           const status = getInstallmentStatus(inst);
@@ -2690,6 +2793,7 @@
 
       const rawBlocks = text.split(/<STMTTRN(?:\s[^>]*)?>/i).slice(1);
       const items = [];
+      let skippedCount = 0;
 
       rawBlocks.forEach((chunk, idx) => {
         const endPos = chunk.search(/<\/STMTTRN>/i);
@@ -2700,20 +2804,32 @@
           return m ? repairMojibakeUTF8(decodeOFXEntities(m[1])).trim() : '';
         };
 
-        const rawAmt = readTag('TRNAMT').replace(/\s+/g, '').replace(',', '.');
-        const numAmt = Number(rawAmt);
-        if (!isFinite(numAmt) || Math.abs(numAmt) < 0.005) return;
+        const rawAmt = readTag('TRNAMT');
+        const numAmt = parseOFXAmountSafe(rawAmt);
+        if (!Number.isFinite(numAmt) || Math.abs(numAmt) < 0.005) {
+          skippedCount += 1;
+          return;
+        }
 
         const rawDate = readTag('DTPOSTED');
         const digits = rawDate.replace(/\D/g, '');
-        const isoDate = digits.length >= 8
+        const candidateDate = digits.length >= 8
           ? `${digits.slice(0, 4)}-${digits.slice(4, 6)}-${digits.slice(6, 8)}`
+          : '';
+        const isoDate = isValidCalendarISO(candidateDate)
+          ? candidateDate
           : (UI.todayISO || getTodayISO());
 
         const fitid = readTag('FITID');
         const trnType = readTag('TRNTYPE').toUpperCase();
         const nameVal = readTag('NAME');
         const memoVal = readTag('MEMO');
+
+        // Se o banco omitiu o sinal negativo e informou TRNTYPE explicitamente de débito, respeita o débito
+        const debitTypes = new Set(['DEBIT', 'PAYMENT', 'FEE', 'SRVCHG', 'ATM', 'POS', 'DIRECTDEBIT']);
+        const resolvedKind = numAmt < 0
+          ? 'expense'
+          : (debitTypes.has(trnType) ? 'expense' : 'income');
 
         let description = memoVal || nameVal || trnType || `Lançamento OFX #${idx + 1}`;
         if (
@@ -2728,7 +2844,7 @@
 
         items.push({
           tempId: generateId(`ofx_${idx}_`),
-          kind: numAmt >= 0 ? 'income' : 'expense',
+          kind: resolvedKind,
           subType: 'regular',
           amount: round2(Math.abs(numAmt)),
           date: isoDate,
@@ -2743,12 +2859,13 @@
         return {
           bankName,
           transactions: [],
-          error: 'O arquivo OFX foi lido, mas não continha lançamentos com valor diferente de zero.'
+          skippedCount,
+          error: 'O arquivo OFX foi lido, mas não continha lançamentos válidos com valor diferente de zero.'
         };
       }
 
       items.sort((a, b) => b.date.localeCompare(a.date));
-      return { bankName, transactions: items, error: '' };
+      return { bankName, transactions: items, skippedCount, error: '' };
     }
 
     function computeAccountBalanceAtDate(acc, allPaidTxs, upToDateISO = '9999-12-31') {
@@ -2884,22 +3001,52 @@
       const totalExcludedBalance = round2(excludedAccounts.reduce((s, a) => s + a.currentBalance, 0));
       const totalAllAccountsBalance = round2(totalBudgetBalance + totalExcludedBalance);
 
-      // 3. Totais do Mês Selecionado (apenas contas NO ORÇAMENTO para o resumo financeiro principal)
-      // Nota: Transferências são neutras e não inflam receitas nem despesas!
+      // Mapa rápido de categorias para verificar se um Estorno (refund) pertence a categoria de Despesa
+      const catKindMap = new Map(categories.map((c) => [c.id, c.kind]));
+
+      // 3. Totais do Mês Selecionado (apenas contas NO ORÇAMENTO e após a data do saldo inicial da conta)
+      // Nota: Transferências são neutras em receitas/despesas; Ajustes de Saldo não inflam receitas/despesas operacionais;
+      // Estornos/Reembolsos (subType === 'refund') abatem a despesa da categoria vinculada quando aplicável.
       const monthTxsAll = enrichedTxs.filter((t) => t.ym === targetYM);
-      const monthTxsBudget = monthTxsAll.filter((t) => includedAccountIds.has(t.accountId));
+      const monthTxsBudget = monthTxsAll.filter((t) => includedAccountIds.has(t.accountId) && !t.beforeFromInitDate);
+
+      const isRefundIntoExpenseCat = (t) =>
+        t.subType === 'refund' &&
+        t.kind === 'income' &&
+        t.categoryId &&
+        catKindMap.get(t.categoryId) === 'expense';
+
+      const isOperationalIncome = (t) =>
+        t.status === 'paid' &&
+        t.kind === 'income' &&
+        t.subType !== 'adjustment' &&
+        !isRefundIntoExpenseCat(t);
+
+      const isOperationalExpense = (t) =>
+        t.status === 'paid' &&
+        t.kind === 'expense' &&
+        t.subType !== 'adjustment';
 
       const monthIncome = round2(
-        monthTxsBudget.filter((t) => t.kind === 'income' && t.status === 'paid').reduce((s, t) => s + t.amount, 0)
+        monthTxsBudget.filter(isOperationalIncome).reduce((s, t) => s + t.amount, 0)
       );
-      const monthExpense = round2(
-        monthTxsBudget.filter((t) => t.kind === 'expense' && t.status === 'paid').reduce((s, t) => s + t.amount, 0)
+      const grossMonthExpense = round2(
+        monthTxsBudget.filter(isOperationalExpense).reduce((s, t) => s + t.amount, 0)
+      );
+      const monthRefundsOnExpense = round2(
+        monthTxsBudget.filter(isRefundIntoExpenseCat).filter((t) => t.status === 'paid').reduce((s, t) => s + t.amount, 0)
+      );
+      const monthExpense = round2(Math.max(0, grossMonthExpense - monthRefundsOnExpense));
+      const monthAdjustmentsNet = round2(
+        monthTxsBudget
+          .filter((t) => t.status === 'paid' && t.subType === 'adjustment')
+          .reduce((s, t) => s + (t.kind === 'income' ? t.amount : -t.amount), 0)
       );
       const monthPendingIncome = round2(
-        monthTxsBudget.filter((t) => t.kind === 'income' && t.status === 'pending').reduce((s, t) => s + t.amount, 0)
+        monthTxsBudget.filter((t) => t.kind === 'income' && t.status === 'pending' && t.subType !== 'adjustment').reduce((s, t) => s + t.amount, 0)
       );
       const monthPendingExpense = round2(
-        monthTxsBudget.filter((t) => t.kind === 'expense' && t.status === 'pending').reduce((s, t) => s + t.amount, 0)
+        monthTxsBudget.filter((t) => t.kind === 'expense' && t.status === 'pending' && t.subType !== 'adjustment').reduce((s, t) => s + t.amount, 0)
       );
       const monthTransfers = round2(
         monthTxsAll
@@ -2907,9 +3054,23 @@
             (t) =>
               t.kind === 'transfer' &&
               t.status === 'paid' &&
+              !t.beforeFromInitDate &&
+              !t.beforeToInitDate &&
               (includedAccountIds.has(t.accountId) || includedAccountIds.has(t.toAccountId))
           )
           .reduce((s, t) => s + t.amount, 0)
+      );
+      // Fluxo líquido entre perímetro no orçamento e contas fora do orçamento no mês
+      const monthOffBudgetNetFlow = round2(
+        monthTxsAll
+          .filter((t) => t.kind === 'transfer' && t.status === 'paid' && !t.beforeFromInitDate && !t.beforeToInitDate)
+          .reduce((s, t) => {
+            const fromIn = includedAccountIds.has(t.accountId);
+            const toIn = includedAccountIds.has(t.toAccountId);
+            if (fromIn && !toIn) return s - t.amount; // Saiu do orçamento para reserva/investimento
+            if (!fromIn && toIn) return s + t.amount; // Entrou no orçamento vindo de reserva/investimento
+            return s;
+          }, 0)
       );
       const monthNetResult = round2(monthIncome - monthExpense);
       const monthSavingsRatePct = monthIncome > 0 ? ((monthIncome - monthExpense) / monthIncome) * 100 : 0;
@@ -2918,7 +3079,17 @@
       const incByCatMap = new Map();
       const expByCatMap = new Map();
       monthTxsBudget.forEach((t) => {
-        if (t.status !== 'paid') return;
+        if (t.status !== 'paid' || t.subType === 'adjustment') return;
+        if (isRefundIntoExpenseCat(t)) {
+          const key = t.categoryId;
+          const catObj = catMap.get(key);
+          if (!expByCatMap.has(key)) {
+            expByCatMap.set(key, { id: key, name: catObj?.name || t.categoryName, color: catObj?.color || t.categoryColor, total: 0, count: 0 });
+          }
+          const entry = expByCatMap.get(key);
+          entry.total = round2(entry.total - t.amount);
+          return;
+        }
         if (t.kind === 'income') {
           const key = t.categoryId || '__uncat_inc';
           if (!incByCatMap.has(key)) {
@@ -2939,10 +3110,12 @@
       });
 
       const incomeByCategory = Array.from(incByCatMap.values())
+        .filter((c) => c.total > 0)
         .sort((a, b) => b.total - a.total)
         .map((c) => ({ ...c, pct: monthIncome > 0 ? (c.total / monthIncome) * 100 : 0 }));
 
       const expenseByCategory = Array.from(expByCatMap.values())
+        .filter((c) => c.total > 0)
         .sort((a, b) => b.total - a.total)
         .map((c) => ({ ...c, pct: monthExpense > 0 ? (c.total / monthExpense) * 100 : 0 }));
 
@@ -2970,9 +3143,13 @@
 
       const monthlySeries = sortedMonthsAsc.map((ym) => {
         const endOfYM = `${ym}-31`;
-        const rowsInYM = paidTxs.filter((t) => t.ym === ym && includedAccountIds.has(t.accountId));
-        const inc = round2(rowsInYM.filter((t) => t.kind === 'income').reduce((s, t) => s + t.amount, 0));
-        const exp = round2(rowsInYM.filter((t) => t.kind === 'expense').reduce((s, t) => s + t.amount, 0));
+        const rowsInYM = enrichedTxs.filter(
+          (t) => t.ym === ym && t.status === 'paid' && includedAccountIds.has(t.accountId) && !t.beforeFromInitDate
+        );
+        const inc = round2(rowsInYM.filter(isOperationalIncome).reduce((s, t) => s + t.amount, 0));
+        const gExp = round2(rowsInYM.filter(isOperationalExpense).reduce((s, t) => s + t.amount, 0));
+        const refExp = round2(rowsInYM.filter(isRefundIntoExpenseCat).reduce((s, t) => s + t.amount, 0));
+        const exp = round2(Math.max(0, gExp - refExp));
         const net = round2(inc - exp);
 
         // Patrimônio acumulado das contas NO ORÇAMENTO ao fim de `ym` (respeitando initialBalanceDate!)
@@ -3031,14 +3208,16 @@
       );
 
       const buildCategoryBudgetProgress = (ymForCalc, limitsMap) => {
-        const expInYM = enrichedTxs.filter(
-          (t) => t.ym === ymForCalc && t.kind === 'expense' && t.status === 'paid' && includedAccountIds.has(t.accountId)
+        const rowsInYM = enrichedTxs.filter(
+          (t) => t.ym === ymForCalc && t.status === 'paid' && includedAccountIds.has(t.accountId) && !t.beforeFromInitDate && t.subType !== 'adjustment'
         );
         return categories
           .filter((c) => c.kind === 'expense')
           .map((c) => {
             const limit = round2(Number(limitsMap?.[c.id]) || 0);
-            const spent = round2(expInYM.filter((t) => t.categoryId === c.id).reduce((s, t) => s + t.amount, 0));
+            const catExp = rowsInYM.filter((t) => t.kind === 'expense' && t.categoryId === c.id).reduce((s, t) => s + t.amount, 0);
+            const catRef = rowsInYM.filter((t) => t.kind === 'income' && t.subType === 'refund' && t.categoryId === c.id).reduce((s, t) => s + t.amount, 0);
+            const spent = round2(Math.max(0, catExp - catRef));
             const pct = limit > 0 ? (spent / limit) * 100 : 0;
             const remaining = round2(limit - spent);
             return {
@@ -3102,6 +3281,8 @@
         monthPendingIncome,
         monthPendingExpense,
         monthTransfers,
+        monthOffBudgetNetFlow,
+        monthAdjustmentsNet,
         monthNetResult,
         monthSavingsRatePct,
         incomeByCategory,
@@ -3161,11 +3342,28 @@
         return touchesScope;
       });
 
-      const paidInScope = periodTxs.filter((t) => t.status === 'paid' && scopedAccIds.has(t.accountId));
-      const totalIncome = round2(paidInScope.filter((t) => t.kind === 'income').reduce((s, t) => s + t.amount, 0));
-      const totalExpense = round2(paidInScope.filter((t) => t.kind === 'expense').reduce((s, t) => s + t.amount, 0));
+      const paidInScope = periodTxs.filter(
+        (t) => t.status === 'paid' && scopedAccIds.has(t.accountId) && !t.beforeFromInitDate
+      );
+      const repCatKindMap = new Map(ov.categories.map((c) => [c.id, c.kind]));
+      const isRepRefundExp = (t) =>
+        t.subType === 'refund' && t.kind === 'income' && t.categoryId && repCatKindMap.get(t.categoryId) === 'expense';
+      const totalIncome = round2(
+        paidInScope
+          .filter((t) => t.kind === 'income' && t.subType !== 'adjustment' && !isRepRefundExp(t))
+          .reduce((s, t) => s + t.amount, 0)
+      );
+      const grossRepExp = round2(
+        paidInScope
+          .filter((t) => t.kind === 'expense' && t.subType !== 'adjustment')
+          .reduce((s, t) => s + t.amount, 0)
+      );
+      const repRefundExp = round2(paidInScope.filter(isRepRefundExp).reduce((s, t) => s + t.amount, 0));
+      const totalExpense = round2(Math.max(0, grossRepExp - repRefundExp));
       const totalTransfers = round2(
-        periodTxs.filter((t) => t.status === 'paid' && t.kind === 'transfer').reduce((s, t) => s + t.amount, 0)
+        periodTxs
+          .filter((t) => t.status === 'paid' && t.kind === 'transfer' && !t.beforeFromInitDate && !t.beforeToInitDate)
+          .reduce((s, t) => s + t.amount, 0)
       );
       const netResult = round2(totalIncome - totalExpense);
       const savingsPct = totalIncome > 0 ? (netResult / totalIncome) * 100 : 0;
@@ -3201,8 +3399,24 @@
         const map = new Map();
         const denom = kindFilter === 'income' ? totalIncome : totalExpense;
         paidInScope
-          .filter((t) => t.kind === kindFilter)
+          .filter((t) => t.subType !== 'adjustment')
           .forEach((t) => {
+            if (kindFilter === 'expense' && isRepRefundExp(t)) {
+              const key = t.categoryId;
+              if (!map.has(key)) {
+                map.set(key, {
+                  categoryId: key,
+                  name: t.categoryName,
+                  color: t.categoryColor,
+                  count: 0,
+                  total: 0,
+                  budgetLimit: mode === 'month' ? round2(Number(monthLimits[key]) || 0) : 0
+                });
+              }
+              map.get(key).total = round2(map.get(key).total - t.amount);
+              return;
+            }
+            if (t.kind !== kindFilter || (kindFilter === 'income' && isRepRefundExp(t))) return;
             const key = t.categoryId || `__none_${kindFilter}`;
             if (!map.has(key)) {
               map.set(key, {
@@ -5307,21 +5521,76 @@
         const existingLoan = !isCreate ? curContracts.find((l) => l.id === loanId) : null;
         const dueDay = Number(startDate.split('-')[2]) || 10;
 
-        const newInstallments = [];
-        for (let i = 0; i < installmentsCount; i++) {
-          const prevInst = existingLoan?.installments?.[i] || null;
-          const { ym, dueDate } = buildDueDateFromStart(startDate, i);
-          newInstallments.push({
-            id: prevInst?.id || `inst_${loanId}_${i + 1}`,
-            number: i + 1,
-            ym,
-            dueDate,
-            scheduledAmount: prevInst && prevInst.paid ? (prevInst.scheduledAmount ?? installmentValue) : installmentValue,
-            amount: prevInst && prevInst.paid ? prevInst.amount : installmentValue,
-            paid: prevInst ? Boolean(prevInst.paid) : false,
-            receivedDate: prevInst ? (prevInst.receivedDate || '') : '',
-            note: prevInst ? (prevInst.note || '') : ''
-          });
+        let newInstallments = [];
+        if (!isCreate && existingLoan && Array.isArray(existingLoan.installments) && existingLoan.installments.length > 0) {
+          const sortedExisting = [...existingLoan.installments].sort((a, b) => a.dueDate.localeCompare(b.dueDate) || a.number - b.number);
+          const paidExisting = sortedExisting.filter((inst) => inst.paid);
+          const highestPaidPos = sortedExisting.reduce((maxIdx, inst, idx) => (inst.paid ? Math.max(maxIdx, idx + 1) : maxIdx), 0);
+
+          if (installmentsCount < paidExisting.length || installmentsCount < highestPaidPos) {
+            showToast(
+              `Não é possível reduzir para ${installmentsCount} parcela(s): há parcela(s) já paga(s) até a posição ${highestPaidPos} (${paidExisting.length} paga(s) no total).`,
+              'error'
+            );
+            return;
+          }
+
+          const financialParamsChanged =
+            round2(Number(existingLoan.principal) || 0) !== round2(principal) ||
+            round2(Number(existingLoan.installmentValue) || 0) !== round2(installmentValue) ||
+            Number(existingLoan.installmentsCount) !== Number(installmentsCount) ||
+            String(existingLoan.startDate || '').slice(0, 10) !== String(startDate).slice(0, 10);
+
+          if (!financialParamsChanged && installmentsCount === sortedExisting.length) {
+            // Preserva integralmente parcelas existentes e eventuais ajustes manuais quando apenas dados cadastrais mudam
+            newInstallments = sortedExisting.map((inst, idx) => ({
+              ...inst,
+              number: idx + 1
+            }));
+          } else {
+            for (let i = 0; i < installmentsCount; i++) {
+              const prevInst = sortedExisting[i] || null;
+              const { ym, dueDate } = buildDueDateFromStart(startDate, i);
+              const prevSchedDefault = prevInst ? buildDueDateFromStart(existingLoan.startDate || startDate, i) : null;
+              const wasManuallyAdjusted = Boolean(
+                prevInst &&
+                !prevInst.paid &&
+                prevSchedDefault &&
+                (prevInst.dueDate !== prevSchedDefault.dueDate || round2(prevInst.amount) !== round2(Number(existingLoan.installmentValue) || installmentValue))
+              );
+
+              newInstallments.push({
+                id: prevInst?.id || `inst_${loanId}_${i + 1}`,
+                number: i + 1,
+                ym: wasManuallyAdjusted ? prevInst.ym : ym,
+                dueDate: wasManuallyAdjusted ? prevInst.dueDate : dueDate,
+                scheduledAmount: prevInst && prevInst.paid
+                  ? (prevInst.scheduledAmount ?? installmentValue)
+                  : (wasManuallyAdjusted ? prevInst.amount : installmentValue),
+                amount: prevInst && prevInst.paid
+                  ? prevInst.amount
+                  : (wasManuallyAdjusted ? prevInst.amount : installmentValue),
+                paid: prevInst ? Boolean(prevInst.paid) : false,
+                receivedDate: prevInst ? (prevInst.receivedDate || '') : '',
+                note: prevInst ? (prevInst.note || '') : ''
+              });
+            }
+          }
+        } else {
+          for (let i = 0; i < installmentsCount; i++) {
+            const { ym, dueDate } = buildDueDateFromStart(startDate, i);
+            newInstallments.push({
+              id: `inst_${loanId}_${i + 1}`,
+              number: i + 1,
+              ym,
+              dueDate,
+              scheduledAmount: installmentValue,
+              amount: installmentValue,
+              paid: false,
+              receivedDate: '',
+              note: ''
+            });
+          }
         }
 
         const contractObj = {
@@ -7068,6 +7337,20 @@
         const status = document.getElementById('ftx-status')?.value === 'pending' ? 'pending' : 'paid';
         const notes = (document.getElementById('ftx-notes')?.value || '').trim();
 
+        const amtCheck = sanitizeMoney(document.getElementById('ftx-amount')?.value, { min: 0.01, max: 999999999.99 });
+        if (!isValidCalendarISO(dateVal)) {
+          showToast('Informe uma data válida no calendário para o lançamento.', 'error');
+          return;
+        }
+        if (!amtCheck.ok) {
+          showToast(
+            amtCheck.reason === 'ABOVE_MAX'
+              ? 'Valor acima do limite permitido. Confira se não digitou dígitos extras por engano.'
+              : 'Informe um valor válido maior que R$ 0,00.',
+            'error'
+          );
+          return;
+        }
         if (!description) {
           showToast('Informe uma descrição para o lançamento.', 'error');
           return;
@@ -7323,22 +7606,26 @@
       evaluateOfxDuplicates(rawItems, accountId, finState) {
         const existingForAcc = (finState.transactions || []).filter((t) => t.accountId === accountId);
         const fitidSet = new Set(existingForAcc.map((t) => (t.fitid || '').trim()).filter(Boolean));
-        const sigSet = new Set(
-          existingForAcc.map(
-            (t) => `${t.date}::${Number(t.amount).toFixed(2)}::${String(t.description || '').trim().toLowerCase()}`
-          )
+        const sigWithoutFitidSet = new Set(
+          existingForAcc
+            .filter((t) => !(t.fitid || '').trim())
+            .map((t) => `${t.date}::${Number(t.amount).toFixed(2)}::${String(t.description || '').trim().toLowerCase()}`)
         );
+        const seenBatchFitids = new Set();
 
         const defaultIncCat = (finState.categories || []).find((c) => c.kind === 'income')?.id || '';
         const defaultExpCat = (finState.categories || []).find((c) => c.kind === 'expense')?.id || '';
 
         return (rawItems || []).map((it) => {
           const cleanFit = String(it.fitid || '').trim();
-          const hasFitMatch = Boolean(cleanFit && fitidSet.has(cleanFit));
+          const hasFitMatch = Boolean(cleanFit && (fitidSet.has(cleanFit) || seenBatchFitids.has(cleanFit)));
+          if (cleanFit) seenBatchFitids.add(cleanFit);
+
           const sig = `${it.date}::${Number(it.amount).toFixed(2)}::${String(it.description || '').trim().toLowerCase()}`;
-          const hasSigMatch = sigSet.has(sig);
+          // Só usa assinatura textual quando o item não possui FITID distinto (evita omitir 2 compras iguais legítimas no mesmo dia)
+          const hasSigMatch = !cleanFit && sigWithoutFitidSet.has(sig);
           const isDuplicate = hasFitMatch || hasSigMatch;
-          const dupReason = hasFitMatch ? 'FITID já importado nesta conta' : hasSigMatch ? 'Mesma data, valor e descrição' : '';
+          const dupReason = hasFitMatch ? 'FITID já importado' : hasSigMatch ? 'Mesma data, valor e descrição' : '';
 
           return {
             ...it,
@@ -7348,6 +7635,21 @@
             categoryId: it.categoryId || (it.kind === 'income' ? defaultIncCat : defaultExpCat)
           };
         });
+      },
+
+      toggleOfxItemKind(tempId) {
+        if (!UI.finOfxModal) return;
+        const fin = normalizeFinanceState(appState.finance, UI.todayISO) || createDefaultFinanceState(UI.todayISO);
+        const firstInc = (fin.categories || []).find((c) => c.kind === 'income')?.id || '';
+        const firstExp = (fin.categories || []).find((c) => c.kind === 'expense')?.id || '';
+        UI.finOfxModal.items = (UI.finOfxModal.items || []).map((it) => {
+          if (it.tempId !== tempId) return it;
+          const nextKind = it.kind === 'income' ? 'expense' : 'income';
+          const curCat = (fin.categories || []).find((c) => c.id === it.categoryId);
+          const nextCat = curCat && curCat.kind === nextKind ? curCat.id : (nextKind === 'income' ? firstInc : firstExp);
+          return { ...it, kind: nextKind, categoryId: nextCat };
+        });
+        renderApp();
       },
 
       onOfxAccountChange(nextAccId) {
@@ -7565,9 +7867,12 @@
           onConfirm: async () => {
             UI.confirmModal = null;
             const nextAccounts = (fin.accounts || []).filter((a) => a.id !== accId);
-            const nextTxs = (fin.transactions || []).filter(
-              (t) => !(t.accountId === accId && t.kind !== 'transfer')
-            );
+            const survivingIds = new Set(nextAccounts.map((a) => a.id));
+            const nextTxs = (fin.transactions || []).filter((t) => {
+              if (t.kind !== 'transfer') return t.accountId !== accId;
+              // Mantém transferência se ao menos uma das pontas ainda existir; remove se ambas ficaram órfãs
+              return survivingIds.has(t.accountId) || survivingIds.has(t.toAccountId);
+            });
             if (UI.finAccountFilter === accId) UI.finAccountFilter = 'all';
             if (UI.finReportAccountScope === accId) UI.finReportAccountScope = 'budget_only';
             await window.AppActions.persistFinanceState(
@@ -7621,8 +7926,27 @@
         const description = (document.getElementById('ftr-desc')?.value || '').trim() || 'Transferência entre contas';
         const notes = (document.getElementById('ftr-notes')?.value || '').trim();
 
+        const trAmtCheck = sanitizeMoney(document.getElementById('ftr-amount')?.value, { min: 0.01, max: 999999999.99 });
+        if (!isValidCalendarISO(dateVal)) {
+          showToast('Informe uma data válida no calendário para a transferência.', 'error');
+          return;
+        }
+        if (!trAmtCheck.ok) {
+          showToast('Informe um valor válido para a transferência.', 'error');
+          return;
+        }
         if (!fromAccountId || !toAccountId || fromAccountId === toAccountId) {
           showToast('Escolha contas de origem e destino diferentes.', 'error');
+          return;
+        }
+        const fromAccObj = (fin.accounts || []).find((a) => a.id === fromAccountId);
+        const toAccObj = (fin.accounts || []).find((a) => a.id === toAccountId);
+        if (fromAccObj && dateVal < (fromAccObj.initialBalanceDate || '1970-01-01')) {
+          showToast(`Data anterior ao saldo inicial de "${fromAccObj.name}" (${formatDateBR(fromAccObj.initialBalanceDate)}).`, 'error');
+          return;
+        }
+        if (toAccObj && dateVal < (toAccObj.initialBalanceDate || '1970-01-01')) {
+          showToast(`Data anterior ao saldo inicial de "${toAccObj.name}" (${formatDateBR(toAccObj.initialBalanceDate)}).`, 'error');
           return;
         }
 
@@ -7985,13 +8309,13 @@
         const rows = rep.periodTxs.map((t) => [
           formatDateBR(t.date),
           formatYMShort(t.ym),
-          `"${kindMap[t.kind] || t.kind}"`,
-          `"${getTxSubTypeLabel(t.subType) || 'Normal'}"`,
-          `"${(t.description || '').replace(/"/g, '""')}"`,
-          `"${(t.accountName || '').replace(/"/g, '""')}"`,
-          `"${(t.toAccountName || '').replace(/"/g, '""')}"`,
+          escapeCSVCell(kindMap[t.kind] || t.kind),
+          escapeCSVCell(getTxSubTypeLabel(t.subType) || 'Normal'),
+          escapeCSVCell(t.description || ''),
+          escapeCSVCell(t.accountName || ''),
+          escapeCSVCell(t.toAccountName || ''),
           t.accountExcluded ? 'Sim' : 'Não',
-          `"${(t.categoryName || '').replace(/"/g, '""')}"`,
+          escapeCSVCell(t.categoryName || ''),
           t.status === 'paid' ? 'Realizado' : 'Pendente',
           t.source === 'ofx' ? 'OFX' : t.source === 'fixed_expense' ? 'Gasto Fixo' : 'Manual',
           (t.kind === 'expense' ? -t.amount : t.amount).toFixed(2).replace('.', ',')
@@ -8240,11 +8564,11 @@
         ];
         const stMap = { paid: 'Pago', upcoming: 'A Vencer', today: 'Vence Hoje', overdue: 'Atrasado' };
         const buildRow = (i, flowLabel) => [
-          `"${flowLabel}"`,
-          `"${(i.personName || '').replace(/"/g, '""')}"`,
-          `"${(i.personPhone || '').replace(/"/g, '""')}"`,
-          `"${(i.loanName || '').replace(/"/g, '""')}"`,
-          `"${i.label}"`,
+          escapeCSVCell(flowLabel),
+          escapeCSVCell(i.personName || ''),
+          escapeCSVCell(i.personPhone || ''),
+          escapeCSVCell(i.loanName || ''),
+          escapeCSVCell(i.label),
           formatYMShort(i.ym),
           formatDateBR(i.dueDate),
           (Number(i.scheduledAmount ?? i.amount) || 0).toFixed(2).replace('.', ','),
@@ -8253,7 +8577,7 @@
           (Number(i.interestPart) || 0).toFixed(2).replace('.', ','),
           stMap[i.status] || i.status,
           i.paid ? formatDateBR(i.receivedDate) : '',
-          `"${(i.note || '').replace(/"/g, '""')}"`
+          escapeCSVCell(i.note || '')
         ];
 
         const rows = [
@@ -12920,7 +13244,12 @@
         const d = UI.finTxModal.data;
         const fin = normalizeFinanceState(appState.finance, UI.todayISO) || createDefaultFinanceState(UI.todayISO);
         const isTr = d.kind === 'transfer';
-        const filteredCats = (fin.categories || []).filter((c) => c.kind === (d.kind === 'income' ? 'income' : 'expense'));
+        const isRefund = d.subType === 'refund';
+        const filteredCats = (fin.categories || []).filter((c) =>
+          d.kind === 'income'
+            ? (isRefund ? true : c.kind === 'income')
+            : c.kind === 'expense'
+        );
 
         html += `
           <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/65 backdrop-blur-xs overflow-y-auto">
@@ -12974,7 +13303,7 @@
                   ${!isTr ? `
                     <div class="col-span-2 sm:col-span-1">
                       <label class="block text-xs font-bold mb-1">Classificação</label>
-                      <select id="ftx-subtype" class="w-full px-3 py-2.5 rounded-xl text-xs font-bold bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+                      <select id="ftx-subtype" onchange="AppActions.onFinTxModalKindChange(document.getElementById('ftx-kind')?.value || '${d.kind}')" class="w-full px-3 py-2.5 rounded-xl text-xs font-bold bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
                         <option value="regular" ${d.subType === 'regular' ? 'selected' : ''}>Normal</option>
                         <option value="refund" ${d.subType === 'refund' ? 'selected' : ''}>Estorno / Reembolso</option>
                         <option value="adjustment" ${d.subType === 'adjustment' ? 'selected' : ''}>Ajuste de Saldo</option>
@@ -13370,8 +13699,15 @@
                                   ? `<span class="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300 text-[10px] font-extrabold" title="${escapeHTML(it.dupReason)}">⚠️ Duplicado</span>`
                                   : `<span class="text-[11px] font-bold text-emerald-600 dark:text-emerald-400">✓ Novo</span>`}
                               </td>
-                              <td class="py-2.5 px-3 text-right font-extrabold ${it.kind === 'income' ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'} whitespace-nowrap">
-                                ${it.kind === 'income' ? '+' : '-'}${formatBRL(it.amount)}
+                              <td class="py-2.5 px-3 text-right whitespace-nowrap">
+                                <button
+                                  type="button"
+                                  onclick="AppActions.toggleOfxItemKind('${it.tempId}')"
+                                  title="Clique para alternar entre Entrada (+) e Saída (-)"
+                                  class="font-extrabold ${it.kind === 'income' ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'} hover:underline cursor-pointer"
+                                >
+                                  ${it.kind === 'income' ? '+' : '-'}${formatBRL(it.amount)}
+                                </button>
                               </td>
                             </tr>
                           `;
