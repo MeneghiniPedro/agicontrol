@@ -1,7 +1,7 @@
 // ============================================================================
-// AgiControl v1.1.3 — Motor do Controle Financeiro, Saldos Datados, Pares & OFX
+// AgiControl v1.2.0 — Motor do Controle Financeiro, Saldos Datados, Pares & OFX
 // ============================================================================
-import { COLOR_THEMES, FIN_WIDGET_CATALOG } from './config.js?v=1.1.3';
+import { COLOR_THEMES, FIN_WIDGET_CATALOG } from './config.js?v=1.2.0';
 import {
   getTodayISO,
   sanitizeSafeId,
@@ -14,8 +14,8 @@ import {
   generateId,
   formatBRL,
   addMonthsToYM
-} from './utils.js?v=1.1.3';
-import { UI, session } from './state.js?v=1.1.3';
+} from './utils.js?v=1.2.0';
+import { UI, session } from './state.js?v=1.2.0';
 
 export function createDefaultFinanceState(todayISO = getTodayISO()) {
   const ym = String(todayISO || getTodayISO()).slice(0, 7);
@@ -26,7 +26,7 @@ export function createDefaultFinanceState(todayISO = getTodayISO()) {
         id: 'acc_default_1',
         name: 'Conta Corrente Principal',
         institution: 'Banco Principal',
-        accountType: 'checking', // 'checking' | 'savings' | 'cash' | 'investment' | 'card'
+        accountType: 'checking', // 'checking' | 'credit_card' | 'savings' | 'cash' | 'investment' | 'card'
         initialBalance: 0,
         initialBalanceDate: startOfMonthISO,
         excludeFromBudget: false,
@@ -51,15 +51,17 @@ export function createDefaultFinanceState(todayISO = getTodayISO()) {
     budgets: {
       [ym]: {
         categoryLimits: {},
-        fixedExpenses: []
+        fixedExpenses: [],
+        fixedIncomes: []
       }
     },
     dashboardWidgets: [
       { id: 'w_month_balance', type: 'month_balance', title: FIN_WIDGET_CATALOG.month_balance.title, enabled: true, order: 0 },
-      { id: 'w_income_pie', type: 'income_pie', title: FIN_WIDGET_CATALOG.income_pie.title, enabled: true, order: 1 },
-      { id: 'w_expense_pie', type: 'expense_pie', title: FIN_WIDGET_CATALOG.expense_pie.title, enabled: true, order: 2 },
-      { id: 'w_cashflow_bar', type: 'cashflow_bar', title: FIN_WIDGET_CATALOG.cashflow_bar.title, enabled: true, order: 3 },
-      { id: 'w_networth_line', type: 'networth_line', title: FIN_WIDGET_CATALOG.networth_line.title, enabled: true, order: 4 }
+      { id: 'w_monthly_forecast', type: 'monthly_forecast', title: FIN_WIDGET_CATALOG.monthly_forecast.title, enabled: true, order: 1 },
+      { id: 'w_income_pie', type: 'income_pie', title: FIN_WIDGET_CATALOG.income_pie.title, enabled: true, order: 2 },
+      { id: 'w_expense_pie', type: 'expense_pie', title: FIN_WIDGET_CATALOG.expense_pie.title, enabled: true, order: 3 },
+      { id: 'w_cashflow_bar', type: 'cashflow_bar', title: FIN_WIDGET_CATALOG.cashflow_bar.title, enabled: true, order: 4 },
+      { id: 'w_networth_line', type: 'networth_line', title: FIN_WIDGET_CATALOG.networth_line.title, enabled: true, order: 5 }
     ],
     meta: {
       seededAt: new Date().toISOString()
@@ -77,7 +79,7 @@ export function normalizeFinanceState(rawFin, fallbackTodayISO = getTodayISO()) 
         id: sanitizeSafeId(a.id || `acc_${idx + 1}`, 'acc_'),
         name: a.name || `Conta ${idx + 1}`,
         institution: a.institution || '',
-        accountType: ['checking', 'savings', 'cash', 'investment', 'card'].includes(a.accountType)
+        accountType: ['checking', 'savings', 'cash', 'investment', 'card', 'credit_card'].includes(a.accountType)
           ? a.accountType
           : 'checking',
         initialBalance: round2(Number(a.initialBalance) || 0),
@@ -186,10 +188,23 @@ export function normalizeFinanceState(rawFin, fallbackTodayISO = getTodayISO()) 
             launchedTxId: fe.launchedTxId || ''
           }))
         : [];
-      budgets[ymKey] = { categoryLimits: catLimits, fixedExpenses };
+      const fixedIncomes = Array.isArray(bVal.fixedIncomes)
+        ? bVal.fixedIncomes.map((fi, idx) => ({
+            id: sanitizeSafeId(fi.id || `fixinc_${ymKey}_${idx + 1}`, 'fixinc_'),
+            name: fi.name || 'Receita Fixa',
+            amount: Math.max(0, round2(Number(fi.amount) || 0)),
+            categoryId: fi.categoryId || '',
+            accountId: fi.accountId || (accounts[0]?.id || ''),
+            dueDay: Math.max(1, Math.min(31, Math.round(Number(fi.dueDay) || 5))),
+            active: fi.active !== false,
+            launchedTxId: fi.launchedTxId || ''
+          }))
+        : [];
+      budgets[ymKey] = { categoryLimits: catLimits, fixedExpenses, fixedIncomes };
     });
   }
 
+  const forecastWidgetSeeded = Boolean(rawFin.meta?.forecastWidgetSeeded);
   let widgets = [];
   if (Array.isArray(rawFin.dashboardWidgets) && rawFin.dashboardWidgets.length > 0) {
     widgets = rawFin.dashboardWidgets
@@ -202,6 +217,19 @@ export function normalizeFinanceState(rawFin, fallbackTodayISO = getTodayISO()) 
         order: typeof w.order === 'number' ? w.order : idx
       }))
       .sort((a, b) => a.order - b.order);
+
+    // Migração suave v1.2.0: disponibiliza o novo dash de Previsão do Mês automaticamente em carteiras existentes
+    if (!forecastWidgetSeeded && !widgets.some((w) => w.type === 'monthly_forecast')) {
+      const insertAt = widgets.length > 0 ? 1 : 0;
+      widgets.splice(insertAt, 0, {
+        id: 'w_monthly_forecast',
+        type: 'monthly_forecast',
+        title: FIN_WIDGET_CATALOG.monthly_forecast.title,
+        enabled: true,
+        order: insertAt
+      });
+      widgets = widgets.map((w, idx) => ({ ...w, order: idx }));
+    }
   } else {
     widgets = defaults.dashboardWidgets.map((w) => ({ ...w }));
   }
@@ -213,7 +241,8 @@ export function normalizeFinanceState(rawFin, fallbackTodayISO = getTodayISO()) 
     budgets,
     dashboardWidgets: widgets,
     meta: {
-      seededAt: rawFin.meta?.seededAt || new Date().toISOString()
+      seededAt: rawFin.meta?.seededAt || new Date().toISOString(),
+      forecastWidgetSeeded: true
     }
   };
 }
@@ -239,7 +268,7 @@ export function ensureFinanceSeededOnAccess(stateObj) {
     transactions: curFin?.transactions || [],
     budgets: curFin && Object.keys(curFin.budgets || {}).length > 0 ? curFin.budgets : seeded.budgets,
     dashboardWidgets: curFin?.dashboardWidgets?.length ? curFin.dashboardWidgets : seeded.dashboardWidgets,
-    meta: { seededAt: curFin?.meta?.seededAt || new Date().toISOString() }
+    meta: { seededAt: curFin?.meta?.seededAt || new Date().toISOString(), forecastWidgetSeeded: true }
   };
   return true;
 }
@@ -274,10 +303,11 @@ export function evaluateTransferPairCandidate(selectedTxs) {
 export function getAccountTypeLabel(type) {
   const map = {
     checking: 'Conta Corrente',
+    credit_card: 'Cartão de Crédito',
     savings: 'Poupança / Reserva',
     cash: 'Dinheiro / Carteira',
     investment: 'Investimentos / Caixinha',
-    card: 'Cartão / Conta Digital'
+    card: 'Conta Digital / Outros'
   };
   return map[type] || 'Conta Corrente';
 }
@@ -745,33 +775,58 @@ export function computeFinanceOverview(referenceMonthYM = null) {
   // Últimos 12 meses para visualização limpa nos gráficos de série
   const chartSeries = monthlySeries.slice(-12);
 
-  // 6. Orçamento Mensal & Gastos Fixos para a competência selecionada
+  // 6. Orçamento Mensal, Gastos Fixos & Receitas Fixas para a competência selecionada
   const budgetYM = UI.finBudgetMonth || targetYM;
-  const rawBudgetForTarget = fin.budgets?.[targetYM] || { categoryLimits: {}, fixedExpenses: [] };
-  const rawBudgetForTab = fin.budgets?.[budgetYM] || { categoryLimits: {}, fixedExpenses: [] };
+  const rawBudgetForTarget = fin.budgets?.[targetYM] || { categoryLimits: {}, fixedExpenses: [], fixedIncomes: [] };
+  const rawBudgetForTab = fin.budgets?.[budgetYM] || { categoryLimits: {}, fixedExpenses: [], fixedIncomes: [] };
 
-  const enrichFixedList = (list) =>
+  const enrichFixedList = (list, fixedKind = 'expense') =>
     (list || []).map((fe) => {
       const cat = catMap.get(fe.categoryId);
       const acc = accMap.get(fe.accountId);
       const linkedTxExists = Boolean(fe.launchedTxId && rawTxs.some((t) => t.id === fe.launchedTxId));
       return {
         ...fe,
+        fixedKind,
         categoryName: cat ? cat.name : 'Sem Categoria',
-        categoryColor: cat ? cat.color : 'slate',
+        categoryColor: cat ? cat.color : (fixedKind === 'income' ? 'emerald' : 'slate'),
         accountName: acc ? acc.name : (accounts[0]?.name || 'Conta Principal'),
+        isAccInBudget: fe.accountId ? includedAccountIds.has(fe.accountId) : true,
         isLaunched: linkedTxExists
       };
     });
 
-  const targetMonthFixedExpenses = enrichFixedList(rawBudgetForTarget.fixedExpenses);
+  const targetMonthFixedExpenses = enrichFixedList(rawBudgetForTarget.fixedExpenses, 'expense');
   const targetMonthFixedTotal = round2(
     targetMonthFixedExpenses.filter((fe) => fe.active !== false).reduce((s, fe) => s + fe.amount, 0)
   );
+  const targetMonthFixedIncomes = enrichFixedList(rawBudgetForTarget.fixedIncomes, 'income');
+  const targetMonthFixedIncomeTotal = round2(
+    targetMonthFixedIncomes.filter((fi) => fi.active !== false).reduce((s, fi) => s + fi.amount, 0)
+  );
 
-  const budgetTabFixedExpenses = enrichFixedList(rawBudgetForTab.fixedExpenses);
+  // Projeção do Mês (Realizado no orçamento + itens fixos ativos ainda não lançados nas contas do orçamento)
+  const targetMonthPendingFixedExpenses = round2(
+    targetMonthFixedExpenses
+      .filter((fe) => fe.active !== false && !fe.isLaunched && fe.isAccInBudget)
+      .reduce((s, fe) => s + fe.amount, 0)
+  );
+  const targetMonthPendingFixedIncomes = round2(
+    targetMonthFixedIncomes
+      .filter((fi) => fi.active !== false && !fi.isLaunched && fi.isAccInBudget)
+      .reduce((s, fi) => s + fi.amount, 0)
+  );
+  const projectedMonthIncome = round2(monthIncome + targetMonthPendingFixedIncomes);
+  const projectedMonthExpense = round2(monthExpense + targetMonthPendingFixedExpenses);
+  const projectedMonthNet = round2(projectedMonthIncome - projectedMonthExpense);
+
+  const budgetTabFixedExpenses = enrichFixedList(rawBudgetForTab.fixedExpenses, 'expense');
   const budgetTabFixedTotal = round2(
     budgetTabFixedExpenses.filter((fe) => fe.active !== false).reduce((s, fe) => s + fe.amount, 0)
+  );
+  const budgetTabFixedIncomes = enrichFixedList(rawBudgetForTab.fixedIncomes, 'income');
+  const budgetTabFixedIncomeTotal = round2(
+    budgetTabFixedIncomes.filter((fi) => fi.active !== false).reduce((s, fi) => s + fi.amount, 0)
   );
 
   const buildCategoryBudgetProgress = (ymForCalc, limitsMap) => {
@@ -858,9 +913,18 @@ export function computeFinanceOverview(referenceMonthYM = null) {
     chartSeries,
     targetMonthFixedExpenses,
     targetMonthFixedTotal,
+    targetMonthFixedIncomes,
+    targetMonthFixedIncomeTotal,
+    targetMonthPendingFixedExpenses,
+    targetMonthPendingFixedIncomes,
+    projectedMonthIncome,
+    projectedMonthExpense,
+    projectedMonthNet,
     targetCategoryBudgets,
     budgetTabFixedExpenses,
     budgetTabFixedTotal,
+    budgetTabFixedIncomes,
+    budgetTabFixedIncomeTotal,
     budgetTabCategoryRows,
     totalBudgetTabLimit,
     totalBudgetTabSpentOnLimited,

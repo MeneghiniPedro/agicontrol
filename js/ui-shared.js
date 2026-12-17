@@ -1,5 +1,5 @@
 // ============================================================================
-// AgiControl v1.1.3 — Telas Compartilhadas (Auth, Backup, Admin, Nuvem & Modais)
+// AgiControl v1.2.0 — Telas Compartilhadas (Auth, Backup, Admin, Nuvem & Modais)
 // ============================================================================
 import {
   APP_VERSION,
@@ -7,7 +7,7 @@ import {
   COLOR_THEMES,
   FIN_WIDGET_CATALOG,
   renderAgiControlLogoSVG
-} from './config.js?v=1.1.3';
+} from './config.js?v=1.2.0';
 import {
   escapeHTML,
   formatBRL,
@@ -18,16 +18,16 @@ import {
   getInitials,
   round2,
   calculateImplicitRate
-} from './utils.js?v=1.1.3';
+} from './utils.js?v=1.2.0';
 import {
   UI,
   session,
   isCurrentUserAdmin,
   isFinanceModule,
   isPayablesMode
-} from './state.js?v=1.1.3';
-import { computePortfolio } from './engine-loans.js?v=1.1.3';
-import { createDefaultFinanceState, normalizeFinanceState, computeFinanceOverview } from './engine-finance.js?v=1.1.3';
+} from './state.js?v=1.2.0';
+import { computePortfolio } from './engine-loans.js?v=1.2.0';
+import { createDefaultFinanceState, normalizeFinanceState, computeFinanceOverview, getAccountTypeLabel } from './engine-finance.js?v=1.2.0';
 
 export function renderStatusBadge(status, extraDays = null) {
   if (status === 'paid') {
@@ -2104,6 +2104,7 @@ export function renderModals() {
                 <label class="block text-xs font-bold mb-1">Tipo de Conta</label>
                 <select id="facc-type" class="w-full px-3 py-2.5 rounded-xl text-xs font-bold bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
                   <option value="checking" ${d.accountType === 'checking' ? 'selected' : ''}>Conta Corrente</option>
+                  <option value="credit_card" ${d.accountType === 'credit_card' ? 'selected' : ''}>Cartão de Crédito</option>
                   <option value="savings" ${d.accountType === 'savings' ? 'selected' : ''}>Poupança / Reserva</option>
                   <option value="investment" ${d.accountType === 'investment' ? 'selected' : ''}>Investimentos / Caixinha</option>
                   <option value="cash" ${d.accountType === 'cash' ? 'selected' : ''}>Dinheiro / Carteira</option>
@@ -2162,13 +2163,13 @@ export function renderModals() {
               <div>
                 <label class="block text-xs font-bold mb-1">Sai da Conta *</label>
                 <select id="ftr-from" class="w-full px-3 py-2.5 rounded-xl text-xs font-bold bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
-                  ${(fin.accounts || []).map((a) => `<option value="${a.id}" ${d.fromAccountId === a.id ? 'selected' : ''}>${escapeHTML(a.name)}</option>`).join('')}
+                  ${(fin.accounts || []).map((a) => `<option value="${a.id}" ${d.fromAccountId === a.id ? 'selected' : ''}>${escapeHTML(a.name)}${a.accountType === 'credit_card' ? ' (Cartão de Crédito)' : ''}</option>`).join('')}
                 </select>
               </div>
               <div>
                 <label class="block text-xs font-bold mb-1">Entra na Conta *</label>
                 <select id="ftr-to" class="w-full px-3 py-2.5 rounded-xl text-xs font-bold bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
-                  ${(fin.accounts || []).map((a) => `<option value="${a.id}" ${d.toAccountId === a.id ? 'selected' : ''}>${escapeHTML(a.name)}</option>`).join('')}
+                  ${(fin.accounts || []).map((a) => `<option value="${a.id}" ${d.toAccountId === a.id ? 'selected' : ''}>${escapeHTML(a.name)}${a.accountType === 'credit_card' ? ' (Cartão de Crédito)' : ''}</option>`).join('')}
                 </select>
               </div>
             </div>
@@ -2200,26 +2201,33 @@ export function renderModals() {
     `;
   }
 
-  // 5I. Modal Controle Financeiro: Novo / Editar Gasto Fixo Mensal
+  // 5I. Modal Controle Financeiro: Novo / Editar Gasto Fixo ou Receita Fixa Mensal
   if (UI.finFixedModal) {
     const d = UI.finFixedModal.data;
+    const isInc = UI.finFixedModal.fixedKind === 'income';
     const fin = normalizeFinanceState(session.appState.finance, UI.todayISO) || createDefaultFinanceState(UI.todayISO);
-    const expCats = (fin.categories || []).filter((c) => c.kind === 'expense');
+    const matchingCats = (fin.categories || []).filter((c) => c.kind === (isInc ? 'income' : 'expense'));
 
     html += `
       <div role="dialog" aria-modal="true" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/65 backdrop-blur-xs">
         <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-md w-full border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden">
           <div class="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
             <div>
-              <h3 class="text-base font-extrabold">${UI.finFixedModal.mode === 'create' ? 'Novo Gasto Fixo Mensal' : 'Editar Gasto Fixo'}</h3>
+              <h3 class="text-base font-extrabold">
+                ${
+                  UI.finFixedModal.mode === 'create'
+                    ? (isInc ? 'Nova Receita Fixa Mensal' : 'Novo Gasto Fixo Mensal')
+                    : (isInc ? 'Editar Receita Fixa' : 'Editar Gasto Fixo')
+                }
+              </h3>
               <p class="text-xs text-slate-500">Competência: ${formatYMShort(UI.finFixedModal.ym)}</p>
             </div>
             <button type="button" onclick="AppActions.closeFinFixedModal()" class="text-slate-400 hover:text-slate-600 cursor-pointer">✕</button>
           </div>
           <form onsubmit="AppActions.submitFinFixedModal(event)" class="p-6 space-y-4">
             <div>
-              <label class="block text-xs font-bold mb-1">Descrição do Gasto Fixo *</label>
-              <input id="ffix-name" type="text" required value="${escapeHTML(d.name || '')}" placeholder="Ex: Aluguel, Energia, Água, Internet, Netflix..." class="w-full px-3.5 py-2.5 rounded-xl text-sm font-semibold bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
+              <label class="block text-xs font-bold mb-1">${isInc ? 'Descrição da Receita Fixa *' : 'Descrição do Gasto Fixo *'}</label>
+              <input id="ffix-name" type="text" required value="${escapeHTML(d.name || '')}" placeholder="${isInc ? 'Ex: Salário, Pró-labore, Aluguel Recebido...' : 'Ex: Aluguel, Energia, Água, Internet, Netflix...'}" class="w-full px-3.5 py-2.5 rounded-xl text-sm font-semibold bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
             </div>
             <div class="grid grid-cols-2 gap-3">
               <div>
@@ -2227,16 +2235,16 @@ export function renderModals() {
                 <input id="ffix-amount" type="number" required min="0.01" step="0.01" value="${d.amount}" placeholder="0,00" class="w-full px-3 py-2.5 rounded-xl text-sm font-extrabold tabular-nums bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
               </div>
               <div>
-                <label class="block text-xs font-bold mb-1">Dia de Vencimento</label>
-                <input id="ffix-day" type="number" min="1" max="31" value="${d.dueDay || 10}" class="w-full px-3 py-2.5 rounded-xl text-sm font-bold tabular-nums bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
+                <label class="block text-xs font-bold mb-1">${isInc ? 'Dia Previsto' : 'Dia de Vencimento'}</label>
+                <input id="ffix-day" type="number" min="1" max="31" value="${d.dueDay || (isInc ? 5 : 10)}" class="w-full px-3 py-2.5 rounded-xl text-sm font-bold tabular-nums bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
               </div>
             </div>
             <div class="grid grid-cols-2 gap-3">
               <div>
-                <label class="block text-xs font-bold mb-1">Categoria de Despesa</label>
+                <label class="block text-xs font-bold mb-1">${isInc ? 'Categoria de Receita' : 'Categoria de Despesa'}</label>
                 <select id="ffix-cat" class="w-full px-3 py-2.5 rounded-xl text-xs font-bold bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
                   <option value="">Sem Categoria</option>
-                  ${expCats.map((c) => `<option value="${c.id}" ${d.categoryId === c.id ? 'selected' : ''}>${escapeHTML(c.name)}</option>`).join('')}
+                  ${matchingCats.map((c) => `<option value="${c.id}" ${d.categoryId === c.id ? 'selected' : ''}>${escapeHTML(c.name)}</option>`).join('')}
                 </select>
               </div>
               <div>
@@ -2247,12 +2255,14 @@ export function renderModals() {
               </div>
             </div>
             <label class="flex items-center gap-2 text-xs font-bold cursor-pointer">
-              <input id="ffix-active" type="checkbox" ${d.active !== false ? 'checked' : ''} class="w-4 h-4 rounded accent-indigo-600" />
-              <span>Gasto fixo ativo na base mensal</span>
+              <input id="ffix-active" type="checkbox" ${d.active !== false ? 'checked' : ''} class="w-4 h-4 rounded ${isInc ? 'accent-emerald-600' : 'accent-indigo-600'}" />
+              <span>${isInc ? 'Receita fixa ativa na previsão mensal' : 'Gasto fixo ativo na base mensal'}</span>
             </label>
             <div class="flex items-center justify-end gap-2 pt-2">
               <button type="button" onclick="AppActions.closeFinFixedModal()" class="px-4 py-2 rounded-xl text-xs font-semibold text-slate-600 cursor-pointer">Cancelar</button>
-              <button type="submit" class="px-5 py-2.5 rounded-xl text-xs font-extrabold bg-indigo-600 hover:bg-indigo-500 text-white cursor-pointer">Salvar Gasto Fixo</button>
+              <button type="submit" class="px-5 py-2.5 rounded-xl text-xs font-extrabold ${isInc ? 'bg-emerald-600 hover:bg-emerald-500' : 'bg-indigo-600 hover:bg-indigo-500'} text-white cursor-pointer">
+                ${isInc ? 'Salvar Receita Fixa' : 'Salvar Gasto Fixo'}
+              </button>
             </div>
           </form>
         </div>
@@ -2300,36 +2310,38 @@ export function renderModals() {
     `;
   }
 
-  // 5K. Modal Controle Financeiro: Prévia de Importação OFX com Ocultação/Marcação Automática de Duplicidades
+  // 5K. Modal Controle Financeiro: Prévia de Importação OFX (Topo & Rodapé Fixos + Tabela Responsiva c/ Valor Visível)
   if (UI.finOfxModal) {
     const om = UI.finOfxModal;
     const fin = normalizeFinanceState(session.appState.finance, UI.todayISO) || createDefaultFinanceState(UI.todayISO);
     const dupCount = (om.items || []).filter((x) => x.isDuplicate).length;
-    const selCount = (om.items || []).filter((x) => x.selected).length;
+    const selItems = (om.items || []).filter((x) => x.selected);
+    const selCount = selItems.length;
     const visibleRows = om.hideDuplicates ? (om.items || []).filter((x) => !x.isDuplicate) : (om.items || []);
 
     html += `
-      <div role="dialog" aria-modal="true" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-xs overflow-y-auto">
-        <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-4xl w-full border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden my-6">
-          <div class="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
-            <div>
-              <span class="text-[10px] font-extrabold uppercase tracking-wider text-teal-600 dark:text-teal-400 block">Importação Segura • Somente OFX</span>
-              <h3 class="text-base font-extrabold text-slate-900 dark:text-white">
-                Prévia do Extrato OFX — ${escapeHTML(om.fileName)} ${om.bankName ? `(${escapeHTML(om.bankName)})` : ''}
-              </h3>
-              <p class="text-xs text-slate-500 tabular-nums">
-                ${om.items.length} transação(ões) lida(s) • <strong>${dupCount}</strong> duplicada(s) detectada(s) • <strong>${selCount}</strong> marcada(s) para importar
-              </p>
+      <div role="dialog" aria-modal="true" class="fixed inset-0 z-50 flex items-center justify-center p-2.5 sm:p-4 bg-slate-950/75 backdrop-blur-xs overflow-hidden">
+        <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-6xl w-full max-h-[92dvh] flex flex-col border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden">
+          <!-- TOPO FIXO: TÍTULO + CONTA DE DESTINO + FILTROS RÁPIDOS -->
+          <div class="shrink-0 px-4 sm:px-6 pt-4 pb-3.5 border-b border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-3">
+            <div class="flex items-start justify-between gap-3">
+              <div class="min-w-0">
+                <span class="text-[10px] font-extrabold uppercase tracking-wider text-teal-600 dark:text-teal-400 block">Importação Segura • Somente OFX</span>
+                <h3 class="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white truncate">
+                  Prévia do Extrato OFX — ${escapeHTML(om.fileName)} ${om.bankName ? `(${escapeHTML(om.bankName)})` : ''}
+                </h3>
+                <p class="text-xs text-slate-500 tabular-nums">
+                  ${om.items.length} transação(ões) lida(s) • <strong>${dupCount}</strong> duplicada(s) detectada(s) • <strong>${selCount}</strong> marcada(s) para importar
+                </p>
+              </div>
+              <button type="button" onclick="AppActions.closeFinOfxModal()" class="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer shrink-0" aria-label="Fechar">✕</button>
             </div>
-            <button type="button" onclick="AppActions.closeFinOfxModal()" class="text-slate-400 hover:text-slate-600 cursor-pointer">✕</button>
-          </div>
 
-          <div class="p-6 space-y-4 max-h-[78vh] overflow-y-auto">
-            <div class="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 flex flex-col md:flex-row md:items-center justify-between gap-3">
+            <div class="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 flex flex-col md:flex-row md:items-center justify-between gap-2.5">
               <div class="flex flex-wrap items-center gap-2">
-                <label class="text-xs font-extrabold">Conta Corrente de Destino:</label>
-                <select onchange="AppActions.onOfxAccountChange(this.value)" class="px-3 py-1.5 rounded-lg text-xs font-extrabold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
-                  ${(fin.accounts || []).map((a) => `<option value="${a.id}" ${om.accountId === a.id ? 'selected' : ''}>${escapeHTML(a.name)}</option>`).join('')}
+                <label class="text-xs font-extrabold whitespace-nowrap">Conta de Destino:</label>
+                <select onchange="AppActions.onOfxAccountChange(this.value)" class="px-3 py-1.5 rounded-lg text-xs font-extrabold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 max-w-full">
+                  ${(fin.accounts || []).map((a) => `<option value="${a.id}" ${om.accountId === a.id ? 'selected' : ''}>${escapeHTML(a.name)} (${escapeHTML(getAccountTypeLabel(a.accountType))})</option>`).join('')}
                 </select>
               </div>
 
@@ -2347,13 +2359,16 @@ export function renderModals() {
                     ${om.hideDuplicates ? `Mostrar ${dupCount} Duplicado(s) Oculto(s)` : 'Ocultar Duplicados'}
                   </button>
                 ` : ''}
-                <button type="button" onclick="AppActions.setOfxSelectMode('non_dup')" class="px-2.5 py-1.5 rounded-lg bg-slate-200/80 dark:bg-slate-700 font-bold cursor-pointer">Somente Novos</button>
-                <button type="button" onclick="AppActions.setOfxSelectMode('all')" class="px-2.5 py-1.5 rounded-lg bg-teal-100 text-teal-800 dark:bg-teal-950 dark:text-teal-300 font-bold cursor-pointer">Forçar Incluir Todos</button>
+                <button type="button" onclick="AppActions.setOfxSelectMode('non_dup')" class="px-2.5 py-1.5 rounded-lg bg-slate-200/80 hover:bg-slate-300/70 dark:bg-slate-700 dark:hover:bg-slate-600 font-bold cursor-pointer">Somente Novos</button>
+                <button type="button" onclick="AppActions.setOfxSelectMode('all')" class="px-2.5 py-1.5 rounded-lg bg-teal-100 hover:bg-teal-200/80 text-teal-800 dark:bg-teal-950 dark:text-teal-300 font-bold cursor-pointer">Forçar Incluir Todos</button>
               </div>
             </div>
+          </div>
 
+          <!-- MIOLO ROLÁVEL: BARRAS VERTICAL E HORIZONTAL SEMPRE ACESSÍVEIS NA BORDA DA LISTA -->
+          <div class="flex-1 min-h-0 px-4 sm:px-6 py-3 flex flex-col overflow-hidden">
             ${visibleRows.length === 0 ? `
-              <div class="p-8 rounded-xl bg-amber-50/50 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-800 text-center space-y-2">
+              <div class="p-8 my-auto rounded-xl bg-amber-50/50 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-800 text-center space-y-2">
                 <p class="text-xs font-extrabold text-amber-900 dark:text-amber-200">
                   Todos os ${om.items.length} lançamentos deste arquivo OFX já constam nesta conta!
                 </p>
@@ -2362,35 +2377,35 @@ export function renderModals() {
                 </button>
               </div>
             ` : `
-              <div class="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-xl">
-                <table class="w-full text-left border-collapse text-xs tabular-nums">
-                  <thead>
-                    <tr class="bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800 text-[11px] font-bold uppercase text-slate-500">
-                      <th class="py-2.5 px-3 text-center">Incluir</th>
-                      <th class="py-2.5 px-3">Data</th>
+              <div data-preserve-scroll-xy="ofx-preview-table" class="touch-scroll-x flex-1 min-h-0 overflow-auto border border-slate-200 dark:border-slate-800 rounded-xl">
+                <table class="w-full min-w-[720px] lg:min-w-0 text-left border-collapse text-xs tabular-nums">
+                  <thead class="sticky top-0 z-10 bg-slate-50 dark:bg-slate-800 shadow-2xs">
+                    <tr class="border-b border-slate-200 dark:border-slate-700 text-[11px] font-bold uppercase text-slate-500 dark:text-slate-400">
+                      <th class="py-2.5 px-2.5 text-center w-14">Incluir</th>
+                      <th class="py-2.5 px-2.5 w-24 whitespace-nowrap">Data</th>
                       <th class="py-2.5 px-3">Descrição do Banco</th>
-                      <th class="py-2.5 px-3">Categoria</th>
-                      <th class="py-2.5 px-3">Verificação</th>
-                      <th class="py-2.5 px-3 text-right">Valor</th>
+                      <th class="py-2.5 px-2.5 w-44">Categoria</th>
+                      <th class="py-2.5 px-2.5 w-24 whitespace-nowrap">Verificação</th>
+                      <th class="py-2.5 px-3 text-right w-32 whitespace-nowrap">Valor</th>
                     </tr>
                   </thead>
                   <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
                     ${visibleRows.map((it) => {
                       const catList = (fin.categories || []).filter((c) => c.kind === it.kind);
                       return `
-                        <tr class="${it.isDuplicate ? 'bg-amber-50/50 dark:bg-amber-950/25' : ''}">
-                          <td class="py-2.5 px-3 text-center">
+                        <tr class="${it.isDuplicate ? 'bg-amber-50/50 dark:bg-amber-950/25' : 'hover:bg-slate-50/70 dark:hover:bg-slate-800/30'}">
+                          <td class="py-2.5 px-2.5 text-center">
                             <input type="checkbox" ${it.selected ? 'checked' : ''} onchange="AppActions.toggleOfxItemSelection('${it.tempId}')" class="w-4 h-4 rounded accent-teal-600 cursor-pointer" />
                           </td>
-                          <td class="py-2.5 px-3 font-bold whitespace-nowrap">${formatDateBR(it.date)}</td>
-                          <td class="py-2.5 px-3 font-semibold text-slate-800 dark:text-slate-200 max-w-xs truncate" title="${escapeHTML(it.description)}">${escapeHTML(it.description)}</td>
-                          <td class="py-2.5 px-3">
-                            <select onchange="AppActions.setOfxItemCategory('${it.tempId}', this.value)" class="px-2 py-1 rounded-lg text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
+                          <td class="py-2.5 px-2.5 font-bold whitespace-nowrap">${formatDateBR(it.date)}</td>
+                          <td class="py-2.5 px-3 font-semibold text-slate-800 dark:text-slate-200 max-w-[200px] md:max-w-[280px] xl:max-w-[420px] truncate" title="${escapeHTML(it.description)}">${escapeHTML(it.description)}</td>
+                          <td class="py-2.5 px-2.5">
+                            <select onchange="AppActions.setOfxItemCategory('${it.tempId}', this.value)" class="w-full max-w-[175px] px-2 py-1 rounded-lg text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
                               <option value="">Sem Categoria</option>
                               ${catList.map((c) => `<option value="${c.id}" ${it.categoryId === c.id ? 'selected' : ''}>${escapeHTML(c.name)}</option>`).join('')}
                             </select>
                           </td>
-                          <td class="py-2.5 px-3 whitespace-nowrap">
+                          <td class="py-2.5 px-2.5 whitespace-nowrap">
                             ${it.isDuplicate
                               ? `<span class="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300 text-[10px] font-extrabold" title="${escapeHTML(it.dupReason)}">⚠️ Duplicado</span>`
                               : `<span class="text-[11px] font-bold text-emerald-600 dark:text-emerald-400">✓ Novo</span>`}
@@ -2412,10 +2427,16 @@ export function renderModals() {
                 </table>
               </div>
             `}
+          </div>
 
-            <div class="flex items-center justify-end gap-2 pt-2">
-              <button type="button" onclick="AppActions.closeFinOfxModal()" class="px-4 py-2.5 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 cursor-pointer">Cancelar</button>
-              <button type="button" onclick="AppActions.confirmFinOfxImport()" class="px-5 py-2.5 rounded-xl text-xs font-extrabold bg-emerald-600 hover:bg-emerald-500 text-white shadow-sm cursor-pointer">
+          <!-- RODAPÉ FIXO: SEMPRE VISÍVEL SEM PRECISAR ROLAR ATÉ O FINAL -->
+          <div class="shrink-0 px-4 sm:px-6 py-3.5 border-t border-slate-200/80 dark:border-slate-800 bg-slate-50/95 dark:bg-slate-900 flex flex-wrap items-center justify-between gap-2.5">
+            <span class="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+              Exibindo <strong>${visibleRows.length}</strong> de <strong>${om.items.length}</strong> item(ns) • Clique no valor caso precise inverter (+/-)
+            </span>
+            <div class="flex items-center gap-2 ml-auto">
+              <button type="button" onclick="AppActions.closeFinOfxModal()" class="px-4 py-2.5 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 cursor-pointer">Cancelar</button>
+              <button type="button" onclick="AppActions.confirmFinOfxImport()" ${selCount === 0 ? 'disabled' : ''} class="px-5 py-2.5 rounded-xl text-xs font-extrabold bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white shadow-sm cursor-pointer">
                 Importar Selecionados (${selCount})
               </button>
             </div>

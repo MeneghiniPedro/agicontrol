@@ -1,5 +1,5 @@
 // ============================================================================
-// AgiControl v1.1.3 — Configuração Firebase, Constantes, Temas & Catálogo
+// AgiControl v1.2.0 — Configuração Firebase, Constantes, Temas & Catálogo
 // ============================================================================
 
 export const FIREBASE_CONFIG = {
@@ -12,7 +12,7 @@ export const FIREBASE_CONFIG = {
   measurementId: "G-PDT055NX13"
 };
 
-export const APP_VERSION = '1.1.3';
+export const APP_VERSION = '1.2.0';
 export const USERNAME_INTERNAL_DOMAIN = '@usuarios.gestaoemprestimos.app';
 export const LOCAL_USER_CACHE_PREFIX = 'gestao_emp_fb_cache_v10_';
 export const WELCOME_LOCAL_PREFIX = 'agicontrol_welcome_dismissed_v19_';
@@ -118,6 +118,11 @@ export function renderAgiControlLogoSVG(sizeClasses = 'w-9 h-9') {
 }
 
 export const FIN_WIDGET_CATALOG = {
+  monthly_forecast: {
+    type: 'monthly_forecast',
+    title: 'Previsão do Mês (Receitas vs. Gastos Previstos)',
+    desc: 'Projeta se o mês tende a fechar no verde ou no vermelho somando realizados com receitas e gastos fixos ainda pendentes.'
+  },
   month_balance: {
     type: 'month_balance',
     title: 'Resumo do Mês (Positivo / Negativo)',

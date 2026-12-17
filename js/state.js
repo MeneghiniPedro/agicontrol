@@ -1,13 +1,13 @@
 // ============================================================================
-// AgiControl v1.1.3 — Estado Central Compartilhado (UI, Sessão & Ponte de Render)
+// AgiControl v1.2.0 — Estado Central Compartilhado (UI, Sessão & Ponte de Render)
 // ============================================================================
 import {
   DEFAULT_PAGE_LIMIT,
   LOCAL_USER_CACHE_PREFIX,
   WELCOME_LOCAL_PREFIX,
   loadInitialThemePreference
-} from './config.js?v=1.1.3';
-import { getTodayISO } from './utils.js?v=1.1.3';
+} from './config.js?v=1.2.0';
+import { getTodayISO } from './utils.js?v=1.2.0';
 
 export function createInitialPortfolioState() {
   return {
@@ -257,8 +257,8 @@ export function setMobileHeaderCollapsed(nextCollapsed, currentY = getCurrentScr
   UI.mobileHeaderCollapsed = nextCollapsed;
   minScrollYWhileOpen = currentY;
   maxScrollYWhileCollapsed = currentY;
-  // Bloqueia oscilações involuntárias de scroll durante os 260ms da animação CSS
-  mobileHeaderLockUntil = performance.now() + 260;
+  // Bloqueia oscilações involuntárias de scroll durante os 380ms da transição suave em CSS
+  mobileHeaderLockUntil = performance.now() + 380;
   applyMobileHeaderCollapseDOM(nextCollapsed);
 }
 
@@ -288,7 +288,7 @@ export function updateMobileHeaderOnScroll() {
   }
 
   // No topo da página, sempre exibe as duas primeiras linhas completas
-  if (currentY <= 12) {
+  if (currentY <= 20) {
     if (UI.mobileHeaderCollapsed) {
       setMobileHeaderCollapsed(false, currentY);
     } else {
@@ -301,7 +301,7 @@ export function updateMobileHeaderOnScroll() {
   const maxScroll = Math.max(0, (docEl ? docEl.scrollHeight : 0) - window.innerHeight);
 
   // Ignora o repique elástico (overscroll bounce) ao bater no final da página no iOS/Android
-  if (maxScroll > 0 && currentY >= maxScroll - 4 && stepDelta < 0) {
+  if (maxScroll > 0 && currentY >= maxScroll - 8 && stepDelta < 0) {
     return;
   }
 
@@ -311,8 +311,8 @@ export function updateMobileHeaderOnScroll() {
       minScrollYWhileOpen = currentY;
     }
     const downDistance = currentY - minScrollYWhileOpen;
-    // Recolhe suavemente independentemente da velocidade (lenta ou rápida) ao acumular 16px de descida
-    if (downDistance >= 16 && currentY > 40 && maxScroll > 120) {
+    // Histerese progressiva: recolhe apenas após um gesto intencional de descida (>= 44px e além de 68px do topo)
+    if (downDistance >= 44 && currentY > 68 && maxScroll > 160) {
       setMobileHeaderCollapsed(true, currentY);
     }
   } else {
@@ -321,8 +321,8 @@ export function updateMobileHeaderOnScroll() {
       maxScrollYWhileCollapsed = currentY;
     }
     const upDistance = maxScrollYWhileCollapsed - currentY;
-    // Reexibe suavemente independentemente da velocidade ao acumular 16px de subida
-    if (upDistance >= 16) {
+    // Reexibe com suavidade após gesto intencional de subida (>= 28px)
+    if (upDistance >= 28) {
       setMobileHeaderCollapsed(false, currentY);
     }
   }

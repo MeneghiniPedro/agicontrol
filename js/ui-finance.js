@@ -1,7 +1,7 @@
 // ============================================================================
-// AgiControl v1.1.3 — Interface do Módulo Controle Financeiro & Gráficos SVG
+// AgiControl v1.2.0 — Interface do Módulo Controle Financeiro & Gráficos SVG
 // ============================================================================
-import { COLOR_THEMES, DEFAULT_PAGE_LIMIT } from './config.js?v=1.1.3';
+import { COLOR_THEMES, DEFAULT_PAGE_LIMIT } from './config.js?v=1.2.0';
 import {
   round2,
   escapeHTML,
@@ -12,15 +12,15 @@ import {
   formatYMCompact,
   addMonthsToYM,
   getInitials
-} from './utils.js?v=1.1.3';
-import { UI } from './state.js?v=1.1.3';
+} from './utils.js?v=1.2.0';
+import { UI } from './state.js?v=1.2.0';
 import {
   computeFinanceOverview,
   evaluateTransferPairCandidate,
   getAccountTypeLabel,
   getTxSubTypeLabel
-} from './engine-finance.js?v=1.1.3';
-import { buildFinanceReportPayload } from './pdf-reports.js?v=1.1.3';
+} from './engine-finance.js?v=1.2.0';
+import { buildFinanceReportPayload } from './pdf-reports.js?v=1.2.0';
 
 export function renderFinancePieChartSVG(slices, kind = 'income') {
   const palette = kind === 'income'
@@ -153,6 +153,89 @@ export function renderFinanceDashboardTab() {
   `;
 
   const renderDashCard = (w) => {
+    if (w.type === 'monthly_forecast') {
+      const projNet = ov.projectedMonthNet;
+      const projZero = Math.abs(projNet) < 0.005;
+      const projPos = projNet > 0;
+      const projBadgeCls = projZero
+        ? 'bg-slate-100 text-slate-700 border-slate-300 dark:bg-slate-800 dark:text-slate-200 dark:border-slate-700'
+        : projPos
+        ? 'bg-emerald-100 text-emerald-800 border-emerald-300 dark:bg-emerald-950 dark:text-emerald-300 dark:border-emerald-800'
+        : 'bg-rose-100 text-rose-800 border-rose-300 dark:bg-rose-950 dark:text-rose-300 dark:border-rose-800';
+      const projBadgeTxt = projZero
+        ? 'Projeção Equilibrada (R$ 0,00)'
+        : projPos
+        ? 'Tendência: Fechar no Verde'
+        : 'Alerta: Tendência no Vermelho';
+      const projBorder = projZero
+        ? 'border-slate-200/80 dark:border-slate-800'
+        : projPos
+        ? 'border-emerald-300/85 dark:border-emerald-800/80'
+        : 'border-rose-300/85 dark:border-rose-800/80';
+
+      const activeFixIncCount = ov.targetMonthFixedIncomes.filter((f) => f.active !== false).length;
+      const activeFixExpCount = ov.targetMonthFixedExpenses.filter((f) => f.active !== false).length;
+
+      return `
+        <div class="lg:col-span-2 bg-white dark:bg-slate-900 rounded-2xl p-5 sm:p-6 border ${projBorder} shadow-sm space-y-4">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-2.5">
+              <span class="px-3 py-1 rounded-full text-xs font-extrabold uppercase border ${projBadgeCls}">
+                ${projBadgeTxt}
+              </span>
+              <h4 class="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white">
+                ${escapeHTML(w.title)} — ${formatYMShort(ov.targetYM)}
+              </h4>
+            </div>
+            <div class="flex items-center gap-2">
+              <button
+                type="button"
+                onclick="AppActions.setTab('fin_budget')"
+                class="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-[11px] font-extrabold cursor-pointer"
+              >
+                Configurar Fixos
+              </button>
+              ${renderWidgetControls(w)}
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-3.5 tabular-nums">
+            <div class="p-4 rounded-xl bg-emerald-50/60 dark:bg-emerald-950/25 border border-emerald-200/70 dark:border-emerald-900/60">
+              <span class="text-[11px] font-extrabold uppercase text-emerald-800 dark:text-emerald-300 block">Receitas Previstas no Mês</span>
+              <strong class="text-xl font-extrabold text-emerald-700 dark:text-emerald-300 mt-1 block">+${formatBRL(ov.projectedMonthIncome)}</strong>
+              <span class="text-[11px] text-slate-500 mt-0.5 block">
+                Realizado: +${formatBRL(ov.monthIncome)} • Fixas a receber: +${formatBRL(ov.targetMonthPendingFixedIncomes)}
+              </span>
+            </div>
+
+            <div class="p-4 rounded-xl bg-rose-50/60 dark:bg-rose-950/25 border border-rose-200/70 dark:border-rose-900/60">
+              <span class="text-[11px] font-extrabold uppercase text-rose-800 dark:text-rose-300 block">Gastos Previstos no Mês</span>
+              <strong class="text-xl font-extrabold text-rose-700 dark:text-rose-300 mt-1 block">-${formatBRL(ov.projectedMonthExpense)}</strong>
+              <span class="text-[11px] text-slate-500 mt-0.5 block">
+                Realizado: -${formatBRL(ov.monthExpense)} • Fixos a pagar: -${formatBRL(ov.targetMonthPendingFixedExpenses)}
+              </span>
+            </div>
+
+            <div class="p-4 rounded-xl ${
+              projZero
+                ? 'bg-slate-50 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700'
+                : projPos
+                ? 'bg-emerald-600 text-white border-emerald-500'
+                : 'bg-rose-600 text-white border-rose-500'
+            } border">
+              <span class="text-[11px] font-extrabold uppercase ${projZero ? 'text-slate-500' : 'text-white/85'} block">Saldo Previsto de Fechamento</span>
+              <strong class="text-xl font-extrabold mt-1 block">
+                ${projNet > 0 ? '+' : ''}${formatBRL(projNet)}
+              </strong>
+              <span class="text-[11px] ${projZero ? 'text-slate-500' : 'text-white/85'} mt-0.5 block">
+                ${activeFixIncCount} receita(s) fixa(s) • ${activeFixExpCount} gasto(s) fixo(s)
+              </span>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
     if (w.type === 'month_balance') {
       const badgeCls = isZero
         ? 'bg-slate-100 text-slate-700 border-slate-300 dark:bg-slate-800 dark:text-slate-200 dark:border-slate-700'
@@ -273,7 +356,7 @@ export function renderFinanceDashboardTab() {
             ${renderWidgetControls(w)}
           </div>
 
-          <div class="overflow-x-auto pb-1">
+          <div data-preserve-scroll-x="fin-cashflow-${escapeHTML(w.id)}" class="touch-scroll-x overflow-x-auto pb-1">
             <div class="min-w-[440px] space-y-2 tabular-nums">
               <div class="h-44 flex items-end gap-2.5 pt-4 px-2 border-b border-slate-200 dark:border-slate-800">
                 ${ov.chartSeries.map((m) => {
@@ -608,6 +691,7 @@ export function renderFinanceTransactionsTab() {
                   }"
                 >
                   <span class="w-2 h-2 rounded-full ${th.dot}"></span>
+                  ${acc.accountType === 'credit_card' ? `<i data-lucide="credit-card" class="w-3.5 h-3.5 opacity-85 shrink-0"></i>` : ''}
                   <span>${escapeHTML(acc.name)}</span>
                   ${acc.excludeFromBudget ? `<span class="text-[10px] opacity-80">[Fora Orç.]</span>` : ''}
                 </button>
@@ -1134,7 +1218,9 @@ export function renderFinanceAccountsTab() {
                 </div>
 
                 <div class="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/70 dark:border-slate-700">
-                  <span class="text-[11px] font-bold uppercase text-slate-400 block">Saldo Atual Calculado</span>
+                  <span class="text-[11px] font-bold uppercase text-slate-400 block">
+                    ${acc.accountType === 'credit_card' ? 'Saldo / Fatura Atual do Cartão' : 'Saldo Atual Calculado'}
+                  </span>
                   <strong class="text-2xl font-extrabold ${acc.currentBalance >= 0 ? 'text-slate-900 dark:text-white' : 'text-rose-600 dark:text-rose-400'} mt-0.5 block">
                     ${formatBRL(acc.currentBalance)}
                   </strong>
@@ -1228,8 +1314,8 @@ export function renderFinanceBudgetTab() {
       <div class="bg-white dark:bg-slate-900 rounded-2xl p-5 border border-slate-200/80 dark:border-slate-800 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <span class="text-[11px] font-extrabold uppercase tracking-wider text-indigo-600 dark:text-indigo-400">Planejamento Mensal</span>
-          <h3 class="text-lg font-extrabold text-slate-900 dark:text-white mt-0.5">Orçamento por Categoria & Gastos Fixos — ${formatYMShort(ov.budgetYM)}</h3>
-          <p class="text-xs text-slate-500">Controle seus custos fixos recorrentes ("sem fazer nada") e acompanhe os tetos de gastos por categoria</p>
+          <h3 class="text-lg font-extrabold text-slate-900 dark:text-white mt-0.5">Orçamento, Receitas Fixas & Gastos Fixos — ${formatYMShort(ov.budgetYM)}</h3>
+          <p class="text-xs text-slate-500">Cadastre suas receitas e despesas recorrentes para projetar o fechamento do mês e controlar tetos por categoria</p>
         </div>
 
         <div class="flex flex-wrap items-center gap-2">
@@ -1247,11 +1333,107 @@ export function renderFinanceBudgetTab() {
             type="button"
             onclick="AppActions.copyPreviousMonthFixedExpenses()"
             class="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs font-bold cursor-pointer"
-            title="Copiar gastos fixos e limites definidos em ${formatYMShort(prevYM)}"
+            title="Copiar receitas fixas, gastos fixos e limites definidos em ${formatYMShort(prevYM)}"
           >
             Copiar de ${formatYMShort(prevYM)}
           </button>
         </div>
+      </div>
+
+      <!-- RESUMO RÁPIDO DA BASE FIXA DO MÊS -->
+      <div class="grid grid-cols-1 sm:grid-cols-3 gap-4 tabular-nums">
+        <div class="bg-white dark:bg-slate-900 rounded-2xl p-4 border border-emerald-200/80 dark:border-emerald-900/60 shadow-sm">
+          <span class="text-[11px] font-extrabold uppercase text-emerald-700 dark:text-emerald-400 block">Receitas Fixas (${formatYMShort(ov.budgetYM)})</span>
+          <strong class="text-xl font-extrabold text-emerald-600 dark:text-emerald-400 mt-1 block">+${formatBRL(ov.budgetTabFixedIncomeTotal)}</strong>
+          <span class="text-[11px] text-slate-500 mt-0.5 block">${ov.budgetTabFixedIncomes.filter((f) => f.active !== false).length} receita(s) recorrente(s) ativa(s)</span>
+        </div>
+        <div class="bg-white dark:bg-slate-900 rounded-2xl p-4 border border-indigo-200/80 dark:border-indigo-900/60 shadow-sm">
+          <span class="text-[11px] font-extrabold uppercase text-indigo-700 dark:text-indigo-400 block">Gastos Fixos (${formatYMShort(ov.budgetYM)})</span>
+          <strong class="text-xl font-extrabold text-indigo-600 dark:text-indigo-400 mt-1 block">-${formatBRL(ov.budgetTabFixedTotal)}</strong>
+          <span class="text-[11px] text-slate-500 mt-0.5 block">${ov.budgetTabFixedExpenses.filter((f) => f.active !== false).length} gasto(s) recorrente(s) ativo(s)</span>
+        </div>
+        <div class="bg-white dark:bg-slate-900 rounded-2xl p-4 border border-slate-200/80 dark:border-slate-800 shadow-sm">
+          <span class="text-[11px] font-extrabold uppercase text-slate-500 dark:text-slate-400 block">Saldo Base Fixo (Receitas - Gastos)</span>
+          <strong class="text-xl font-extrabold ${(ov.budgetTabFixedIncomeTotal - ov.budgetTabFixedTotal) >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'} mt-1 block">
+            ${(ov.budgetTabFixedIncomeTotal - ov.budgetTabFixedTotal) > 0 ? '+' : ''}${formatBRL(round2(ov.budgetTabFixedIncomeTotal - ov.budgetTabFixedTotal))}
+          </strong>
+          <span class="text-[11px] text-slate-500 mt-0.5 block">Margem livre antes dos gastos variáveis</span>
+        </div>
+      </div>
+
+      <!-- SEÇÃO 0: RECEITAS FIXAS MENSAIS (SALÁRIO, PRÓ-LABORE, ALUGUÉIS, ETC.) -->
+      <div class="bg-white dark:bg-slate-900 rounded-2xl p-5 sm:p-6 border border-slate-200/80 dark:border-slate-800 shadow-sm space-y-4">
+        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-100 dark:border-slate-800">
+          <div>
+            <span class="text-[11px] font-extrabold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">Entradas Recorrentes</span>
+            <h4 class="text-base font-extrabold text-slate-900 dark:text-white mt-0.5 tabular-nums">
+              Receitas Fixas do Mês: <span class="text-emerald-600 dark:text-emerald-400">+${formatBRL(ov.budgetTabFixedIncomeTotal)}</span>
+            </h4>
+            <p class="text-xs text-slate-500">Cadastre salário, pró-labore, contratos mensais ou qualquer categoria de receita e lance no extrato com 1 clique ao receber.</p>
+          </div>
+          <button
+            type="button"
+            onclick="AppActions.openFinFixedModal(null, 'income')"
+            class="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold shadow-xs cursor-pointer shrink-0"
+          >
+            <i data-lucide="plus" class="w-3.5 h-3.5"></i> Nova Receita Fixa
+          </button>
+        </div>
+
+        ${ov.budgetTabFixedIncomes.length === 0 ? `
+          <div class="p-7 rounded-xl bg-slate-50 dark:bg-slate-800/40 border border-dashed border-slate-300 dark:border-slate-700 text-center space-y-2">
+            <p class="text-xs font-bold text-slate-600 dark:text-slate-300">Nenhuma receita fixa cadastrada em ${formatYMShort(ov.budgetYM)}.</p>
+            <p class="text-[11px] text-slate-500">Adicione suas entradas previstas (como Salário ou Pró-labore) para alimentar o dash de Previsão do Mês.</p>
+          </div>
+        ` : `
+          <div data-preserve-scroll-x="fin-fixed-incomes-table" class="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-xl">
+            <table class="w-full text-left border-collapse text-xs tabular-nums">
+              <thead>
+                <tr class="bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800 text-[11px] font-bold uppercase text-slate-500">
+                  <th class="py-2.5 px-4">Descrição da Receita Fixa</th>
+                  <th class="py-2.5 px-3">Categoria & Conta Padrão</th>
+                  <th class="py-2.5 px-3 text-center">Dia Previsto</th>
+                  <th class="py-2.5 px-3 text-center">Status no Mês</th>
+                  <th class="py-2.5 px-3 text-right">Valor Mensal</th>
+                  <th class="py-2.5 px-4 text-right">Ações</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+                ${ov.budgetTabFixedIncomes.map((fi) => `
+                  <tr class="${fi.active === false ? 'opacity-55' : ''}">
+                    <td class="py-3 px-4 font-extrabold text-slate-900 dark:text-white">
+                      ${escapeHTML(fi.name)}
+                      ${fi.active === false ? `<span class="ml-1.5 px-2 py-0.5 rounded bg-slate-200 dark:bg-slate-700 text-[10px] font-bold">Pausada</span>` : ''}
+                    </td>
+                    <td class="py-3 px-3 text-slate-600 dark:text-slate-300">${escapeHTML(fi.categoryName)} • ${escapeHTML(fi.accountName)}</td>
+                    <td class="py-3 px-3 text-center font-bold">Dia ${String(fi.dueDay).padStart(2, '0')}</td>
+                    <td class="py-3 px-3 text-center">
+                      ${fi.isLaunched
+                        ? `<span class="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300 font-extrabold text-[10px]">✓ Já Lançada</span>`
+                        : `<span class="px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300 font-bold text-[10px]">Prevista</span>`}
+                    </td>
+                    <td class="py-3 px-3 text-right font-extrabold text-emerald-600 dark:text-emerald-400 text-sm">+${formatBRL(fi.amount)}</td>
+                    <td class="py-3 px-4 text-right whitespace-nowrap">
+                      <button
+                        type="button"
+                        onclick="AppActions.launchFinFixedAsTransaction('${fi.id}', 'income')"
+                        class="px-2.5 py-1.5 rounded-lg ${fi.isLaunched ? 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300' : 'bg-emerald-600 hover:bg-emerald-500 text-white'} text-[11px] font-extrabold cursor-pointer mr-1"
+                      >
+                        ${fi.isLaunched ? 'Relançar' : 'Lançar Recebido'}
+                      </button>
+                      <button type="button" onclick="AppActions.openFinFixedModal('${fi.id}', 'income')" class="p-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300 cursor-pointer" title="Editar">
+                        <i data-lucide="edit-3" class="w-3.5 h-3.5"></i>
+                      </button>
+                      <button type="button" onclick="AppActions.confirmDeleteFinFixed('${fi.id}', 'income')" class="p-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400 cursor-pointer" title="Remover">
+                        <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
+                      </button>
+                    </td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
+          </div>
+        `}
       </div>
 
       <!-- SEÇÃO 1: GASTOS FIXOS MENSAIS ("O QUE VOCÊ GASTA SEM FAZER NADA") -->
@@ -1266,7 +1448,7 @@ export function renderFinanceBudgetTab() {
           </div>
           <button
             type="button"
-            onclick="AppActions.openFinFixedModal()"
+            onclick="AppActions.openFinFixedModal(null, 'expense')"
             class="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-extrabold shadow-xs cursor-pointer shrink-0"
           >
             <i data-lucide="plus" class="w-3.5 h-3.5"></i> Novo Gasto Fixo
@@ -1279,7 +1461,7 @@ export function renderFinanceBudgetTab() {
             <p class="text-[11px] text-slate-500">Adicione seus gastos fixos para enxergar nos relatórios quanto do seu mês já nasce comprometido.</p>
           </div>
         ` : `
-          <div class="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-xl">
+          <div data-preserve-scroll-x="fin-fixed-expenses-table" class="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-xl">
             <table class="w-full text-left border-collapse text-xs tabular-nums">
               <thead>
                 <tr class="bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800 text-[11px] font-bold uppercase text-slate-500">

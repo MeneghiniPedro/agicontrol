@@ -1,8 +1,8 @@
 // ============================================================================
-// AgiControl v1.1.3 — Orquestrador Principal (renderApp, Eventos & Bootstrap)
+// AgiControl v1.2.0 — Orquestrador Principal (renderApp, Eventos & Bootstrap)
 // ============================================================================
-import { APP_VERSION, renderAgiControlLogoSVG } from './config.js?v=1.1.3';
-import { escapeHTML, formatYMShort } from './utils.js?v=1.1.3';
+import { APP_VERSION, renderAgiControlLogoSVG } from './config.js?v=1.2.0';
+import { escapeHTML, formatYMShort } from './utils.js?v=1.2.0';
 import {
   UI,
   session,
@@ -14,17 +14,17 @@ import {
   getActiveContextEntityId,
   updateMobileHeaderOnScroll,
   updateNavTabsScrollArrows
-} from './state.js?v=1.1.3';
-import { computePortfolio } from './engine-loans.js?v=1.1.3';
-import { computeFinanceOverview } from './engine-finance.js?v=1.1.3';
-import { initFirebaseEngine } from './firebase-sync.js?v=1.1.3';
+} from './state.js?v=1.2.0';
+import { computePortfolio } from './engine-loans.js?v=1.2.0';
+import { computeFinanceOverview } from './engine-finance.js?v=1.2.0';
+import { initFirebaseEngine } from './firebase-sync.js?v=1.2.0';
 import {
   renderDashboardTab,
   renderClientsTab,
   renderScheduleTab,
   renderReportsTab,
   renderSimulatorTab
-} from './ui-loans.js?v=1.1.3';
+} from './ui-loans.js?v=1.2.0';
 import {
   renderFinanceDashboardTab,
   renderFinanceTransactionsTab,
@@ -32,7 +32,7 @@ import {
   renderFinanceBudgetTab,
   renderFinanceCategoriesTab,
   renderFinanceReportsTab
-} from './ui-finance.js?v=1.1.3';
+} from './ui-finance.js?v=1.2.0';
 import {
   renderCloudStatusPill,
   renderBackupTab,
@@ -40,8 +40,8 @@ import {
   renderCloudSecurityTab,
   renderModals,
   renderAuthScreenHTML
-} from './ui-shared.js?v=1.1.3';
-import { attachGlobalActions } from './actions.js?v=1.1.3';
+} from './ui-shared.js?v=1.2.0';
+import { attachGlobalActions } from './actions.js?v=1.2.0';
 
 attachGlobalActions();
 registerRenderCallback(renderApp, renderAuthScreenHTML);
@@ -178,8 +178,32 @@ export function renderApp() {
     UI.activeTab = isFin ? 'fin_dash' : 'dashboard';
   }
 
-  const prevChartScroll = document.getElementById('monthly-chart-scroll')?.scrollLeft || 0;
-  const prevTabsScroll = document.getElementById('top-nav-tabs-scroll')?.scrollLeft || 0;
+  // Preservação universal de scroll horizontal (e vertical em listas de modais) antes de re-renderizar o DOM
+  const preservedScrollById = new Map();
+  const preservedScrollByKeyX = new Map();
+  const preservedScrollByKeyXY = new Map();
+  const preservedAutoScrollX = new Map();
+
+  root.querySelectorAll('[id]').forEach((el) => {
+    if (el.scrollLeft > 0) preservedScrollById.set(el.id, el.scrollLeft);
+  });
+  root.querySelectorAll('[data-preserve-scroll-x]').forEach((el) => {
+    const key = el.getAttribute('data-preserve-scroll-x');
+    if (key && el.scrollLeft > 0) preservedScrollByKeyX.set(key, el.scrollLeft);
+  });
+  root.querySelectorAll('[data-preserve-scroll-xy]').forEach((el) => {
+    const key = el.getAttribute('data-preserve-scroll-xy');
+    if (key && (el.scrollLeft > 0 || el.scrollTop > 0)) {
+      preservedScrollByKeyXY.set(key, { left: el.scrollLeft, top: el.scrollTop });
+    }
+  });
+  root.querySelectorAll('.overflow-x-auto, .overflow-auto, .touch-scroll-x').forEach((el, idx) => {
+    if (el.id || el.hasAttribute('data-preserve-scroll-x') || el.hasAttribute('data-preserve-scroll-xy')) return;
+    if (el.scrollLeft > 0) {
+      const inDialog = Boolean(el.closest('[role="dialog"]'));
+      preservedAutoScrollX.set(`${inDialog ? 'dlg' : 'main'}_${UI.activeTab}_${idx}`, el.scrollLeft);
+    }
+  });
 
   const isPay = isPayablesMode();
   const activeCtx = getActiveContextEntityId();
@@ -620,13 +644,28 @@ export function renderApp() {
     chk.indeterminate = chk.getAttribute('data-indeterminate') === 'true';
   });
 
-  const nextChartScroll = document.getElementById('monthly-chart-scroll');
-  if (nextChartScroll && prevChartScroll > 0) {
-    nextChartScroll.scrollLeft = prevChartScroll;
-  }
-  const nextTabsScroll = document.getElementById('top-nav-tabs-scroll');
-  if (nextTabsScroll && prevTabsScroll > 0) {
-    nextTabsScroll.scrollLeft = prevTabsScroll;
+  preservedScrollById.forEach((left, id) => {
+    const el = document.getElementById(id);
+    if (el) el.scrollLeft = left;
+  });
+  preservedScrollByKeyX.forEach((left, key) => {
+    const el = Array.from(root.querySelectorAll('[data-preserve-scroll-x]')).find((n) => n.getAttribute('data-preserve-scroll-x') === key);
+    if (el) el.scrollLeft = left;
+  });
+  preservedScrollByKeyXY.forEach((pos, key) => {
+    const el = Array.from(root.querySelectorAll('[data-preserve-scroll-xy]')).find((n) => n.getAttribute('data-preserve-scroll-xy') === key);
+    if (el) {
+      if (pos.left > 0) el.scrollLeft = pos.left;
+      if (pos.top > 0) el.scrollTop = pos.top;
+    }
+  });
+  if (preservedAutoScrollX.size > 0) {
+    root.querySelectorAll('.overflow-x-auto, .overflow-auto, .touch-scroll-x').forEach((el, idx) => {
+      if (el.id || el.hasAttribute('data-preserve-scroll-x') || el.hasAttribute('data-preserve-scroll-xy')) return;
+      const inDialog = Boolean(el.closest('[role="dialog"]'));
+      const savedLeft = preservedAutoScrollX.get(`${inDialog ? 'dlg' : 'main'}_${UI.activeTab}_${idx}`);
+      if (savedLeft > 0) el.scrollLeft = savedLeft;
+    });
   }
 
   if (preserveFocusInfo) {
